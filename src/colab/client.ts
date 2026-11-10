@@ -106,7 +106,12 @@ export class ColabClient {
           );
         } catch (error) {
           if (error instanceof ColabRequestError && error.status === 412) {
-            throw new TooManyAssignmentsError(error.message);
+            // The 412 body is a generic Google error page with no detail.
+            const kind = params.accelerator ?? params.variant;
+            throw new TooManyAssignmentsError(
+              `Concurrent runtime limit reached for ${kind}. ` +
+                `Destroy an existing ${kind} runtime first (colab runtime destroy -e <endpoint>).`,
+            );
           }
           if (error instanceof ColabRequestError && error.status === 503) {
             throw new AcceleratorUnavailableError(

@@ -16,7 +16,12 @@ import {
   listStoredServers,
   storeServer,
   removeStoredServer,
+  updateServerToken,
 } from './storage.js';
+
+// Shorter than the daemon's own refresh margin, so records a live daemon
+// serves are left to it.
+const TOKEN_RENEW_MARGIN_MS = 60 * 1000;
 
 export class RuntimeManager {
   constructor(private readonly colabClient: ColabClient) {}
@@ -26,7 +31,7 @@ export class RuntimeManager {
    * record (a runtime created in the Colab web UI or on another machine) is
    * adopted if the account still has it. Without an endpoint, the newest local
    * record wins; with none, a sole active runtime is adopted unless
-   * `adoptSole` is false.
+   * `adoptSole` is false. The returned record's proxy token is usable.
    */
   async resolveTarget(
     endpoint?: string,
@@ -34,7 +39,7 @@ export class RuntimeManager {
   ): Promise<StoredServer> {
     if (endpoint) {
       const server = this.getServerByEndpoint(endpoint);
-      if (server) return server;
+      if (server) return this.withFreshToken(server);
 
       const assignment = (await this.list()).find((a) => a.endpoint === endpoint);
       if (!assignment) {
@@ -61,8 +66,9 @@ export class RuntimeManager {
       );
     }
 
-    if (assignments.some((a) => a.endpoint === server.endpoint)) {
-      return server;
+    const listed = assignments.find((a) => a.endpoint === server.endpoint);
+    if (listed) {
+      return this.withFreshToken(server, listed);
     }
 
     await stopDaemon(server.id);
@@ -198,6 +204,28 @@ export class RuntimeManager {
     storeServer(server);
     log.debug('Adopted runtime created outside this CLI:', assignment.endpoint);
     return server;
+  }
+
+  /**
+   * Renews a record's proxy token once it has (nearly) expired. Only a running
+   * daemon refreshes tokens, so records without one (adopted runtimes, or a
+   * daemon that has exited) go stale, and the proxy answers a stale token with
+   * 404. A token from the assignments listing is used when there is one.
+   */
+  private async withFreshToken(
+    server: StoredServer,
+    listed?: ListedAssignment,
+  ): Promise<StoredServer> {
+    if (server.tokenExpiry.getTime() - Date.now() > TOKEN_RENEW_MARGIN_MS) {
+      return server;
+    }
+    const proxy =
+      listed?.runtimeProxyInfo ??
+      (await this.colabClient.refreshConnection(server.endpoint));
+    const tokenExpiry = new Date(Date.now() + proxy.tokenExpiresInSeconds * 1000);
+    updateServerToken(server.id, proxy.token, proxy.url, tokenExpiry);
+    log.debug('Renewed expired proxy token for', server.endpoint);
+    return { ...server, proxyUrl: proxy.url, token: proxy.token, tokenExpiry };
   }
 
   getLatestServer(): StoredServer | undefined {

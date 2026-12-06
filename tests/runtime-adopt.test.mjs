@@ -121,6 +121,50 @@ test('without an endpoint or local records, only a sole active runtime is adopte
   assert.equal(out.sole, 'solo');
 });
 
+const STORED = `{
+  id: '123e4567-e89b-42d3-a456-426614174000', label: 'Colab GPU T4', variant: 'GPU',
+  accelerator: 'T4', endpoint: 'cli-ep', proxyUrl: 'https://cli.proxy', token: 'old',
+  dateAssigned: new Date('2026-06-01T00:00:00Z'), kernelName: 'python3',
+}`;
+
+test('an expired token on a named record is renewed and saved', (t) => {
+  const out = run(tempHome(t), `
+    storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() - 1000) });
+    const server = await manager.resolveTarget('cli-ep');
+    console.log(JSON.stringify({ server, stored: storage.listStoredServers()[0], refresh: calls.refresh }));
+  `);
+  assert.deepEqual(out.refresh, ['cli-ep']);
+  for (const s of [out.server, out.stored]) {
+    assert.equal(s.token, 'refreshed');
+    assert.equal(s.proxyUrl, 'https://refreshed.proxy');
+    assert.ok(new Date(s.tokenExpiry) > new Date());
+  }
+});
+
+test('an expired token on the default record is renewed from the listing', (t) => {
+  const out = run(tempHome(t), `
+    storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() + 30_000) });
+    active = [assignment('cli-ep')];
+    const server = await manager.resolveTarget();
+    console.log(JSON.stringify({ server, stored: storage.listStoredServers()[0], refresh: calls.refresh }));
+  `);
+  assert.deepEqual(out.refresh, []);
+  assert.equal(out.server.token, 'tok-cli-ep');
+  assert.equal(out.stored.token, 'tok-cli-ep');
+  assert.equal(out.stored.proxyUrl, 'https://cli-ep.proxy');
+});
+
+test('a token that is still valid is left alone', (t) => {
+  const out = run(tempHome(t), `
+    storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() + 600_000) });
+    active = [assignment('cli-ep')];
+    const named = await manager.resolveTarget('cli-ep');
+    const fallback = await manager.resolveTarget();
+    console.log(JSON.stringify({ tokens: [named.token, fallback.token, storage.listStoredServers()[0].token], refresh: calls.refresh }));
+  `);
+  assert.deepEqual(out, { tokens: ['old', 'old', 'old'], refresh: [] });
+});
+
 test('adopting an older runtime does not replace a newer local default', (t) => {
   const out = run(tempHome(t), `
     storage.storeServer({

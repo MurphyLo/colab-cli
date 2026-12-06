@@ -1,4 +1,4 @@
-import { randomUUID, UUID } from 'crypto';
+import { createHash, randomUUID, UUID } from 'crypto';
 import {
   Assignment,
   ListedAssignment,
@@ -21,25 +21,46 @@ import {
 export class RuntimeManager {
   constructor(private readonly colabClient: ColabClient) {}
 
-  async resolveTarget(endpoint?: string): Promise<StoredServer> {
+  /**
+   * Picks the runtime a command acts on. An explicit endpoint without a local
+   * record (a runtime created in the Colab web UI or on another machine) is
+   * adopted if the account still has it. Without an endpoint, the newest local
+   * record wins; with none, a sole active runtime is adopted unless
+   * `adoptSole` is false.
+   */
+  async resolveTarget(
+    endpoint?: string,
+    { adoptSole = true }: { adoptSole?: boolean } = {},
+  ): Promise<StoredServer> {
     if (endpoint) {
       const server = this.getServerByEndpoint(endpoint);
-      if (!server) {
+      if (server) return server;
+
+      const assignment = (await this.list()).find((a) => a.endpoint === endpoint);
+      if (!assignment) {
         throw new Error(
-          `No local record for endpoint ${endpoint}. Run \`colab runtime list\` to see active runtimes.`,
+          `Runtime ${endpoint} is not active for this account. Run \`colab runtime list\` to see active runtimes.`,
         );
       }
-      return server;
+      return this.adopt(assignment);
     }
 
     const server = this.getLatestServer();
+    const assignments = await this.list();
     if (!server) {
+      if (assignments.length === 1 && adoptSole) {
+        return this.adopt(assignments[0]);
+      }
+      if (assignments.length === 0) {
+        throw new Error(
+          'No runtime found. Create one first with `colab runtime create`.',
+        );
+      }
       throw new Error(
-        'No runtime found. Create one first with `colab runtime create`.',
+        `No runtime selected. Active runtimes: ${assignments.map((a) => a.endpoint).join(', ')}. Use --endpoint to specify.`,
       );
     }
 
-    const assignments = await this.list();
     if (assignments.some((a) => a.endpoint === server.endpoint)) {
       return server;
     }
@@ -149,6 +170,36 @@ export class RuntimeManager {
     return this.getServerByEndpoint(assignment.endpoint)?.dateAssigned;
   }
 
+  /**
+   * Records a runtime assigned outside this CLI so the daemon-backed commands
+   * can use it. The local id is derived from the endpoint, so concurrent
+   * adoptions of one runtime share a record and a daemon.
+   */
+  private async adopt(assignment: ListedAssignment): Promise<StoredServer> {
+    const proxy =
+      assignment.runtimeProxyInfo ??
+      (await this.colabClient.refreshConnection(assignment.endpoint));
+    const server: StoredServer = {
+      id: adoptedServerId(assignment.endpoint),
+      label: `Colab ${variantToMachineType(assignment.variant)}${
+        assignment.accelerator !== 'NONE' ? ` ${assignment.accelerator}` : ''
+      }`,
+      variant: assignment.variant,
+      accelerator: assignment.accelerator,
+      endpoint: assignment.endpoint,
+      proxyUrl: proxy.url,
+      token: proxy.token,
+      tokenExpiry: new Date(Date.now() + proxy.tokenExpiresInSeconds * 1000),
+      // The runtime's own start time keeps adoption from making it the
+      // default target over runtimes created more recently.
+      dateAssigned: (await this.getCreatedAt(assignment)) ?? new Date(),
+      kernelName: 'python3',
+    };
+    storeServer(server);
+    log.debug('Adopted runtime created outside this CLI:', assignment.endpoint);
+    return server;
+  }
+
   getLatestServer(): StoredServer | undefined {
     const servers = listStoredServers();
     if (servers.length === 0) return undefined;
@@ -216,4 +267,15 @@ export class RuntimeManager {
 
     return Shape.HIGHMEM;
   }
+}
+
+function adoptedServerId(endpoint: string): UUID {
+  const hex = createHash('sha256').update(`adopted-runtime:${endpoint}`).digest('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `8${hex.slice(13, 16)}`,
+    `${((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-') as UUID;
 }

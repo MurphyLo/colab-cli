@@ -337,7 +337,8 @@ export async function destroyRuntimeCommand(
   endpoint?: string,
 ): Promise<void> {
   if (!endpoint) {
-    const server = await runtimeManager.resolveTarget();
+    // Never destroy a runtime this CLI did not create unless it is named.
+    const server = await runtimeManager.resolveTarget(undefined, { adoptSole: false });
     endpoint = server.endpoint;
   }
 

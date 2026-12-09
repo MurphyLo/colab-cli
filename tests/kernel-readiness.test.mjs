@@ -16,7 +16,9 @@ const KERNEL = { id: 'kernel-1', name: 'julia' };
 async function jupyter(t) {
   const mock = {
     denySessions: 0, denyChannels: 0, hangUpgrades: false, closeBeforeReady: 0,
+    staleEmptyKernelOnce: false,
     sessions: 0, restarts: 0, channels: 0, deletedKernel: false,
+    sessionBodies: [], deletedSessions: [],
   };
   const server = http.createServer((req, res) => {
     const json = (status, body) => {
@@ -24,9 +26,29 @@ async function jupyter(t) {
       res.end(JSON.stringify(body));
     };
     if (req.method === 'POST' && req.url.startsWith('/api/sessions')) {
-      mock.sessions++;
-      if (mock.denySessions) return json(mock.denySessions, {});
-      return json(201, { id: 'session-1', name: 'colab-cli', path: '/colab-cli', type: 'console', kernel: KERNEL });
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        mock.sessions++;
+        if (raw) mock.sessionBodies.push(JSON.parse(raw));
+        if (mock.denySessions) return json(mock.denySessions, {});
+        if (mock.staleEmptyKernelOnce) {
+          mock.staleEmptyKernelOnce = false;
+          return json(201, {
+            id: 'stale-session', name: 'colab-cli', path: '/colab-cli', type: 'console',
+            kernel: { id: '', name: KERNEL.name },
+          });
+        }
+        return json(201, { id: 'session-1', name: 'colab-cli', path: '/colab-cli', type: 'console', kernel: KERNEL });
+      });
+      return;
+    }
+    if (req.method === 'DELETE' && req.url.startsWith('/api/sessions/')) {
+      mock.deletedSessions.push(decodeURIComponent(req.url.slice('/api/sessions/'.length)));
+      res.writeHead(204);
+      res.end();
+      return;
     }
     if (req.method === 'POST' && req.url === `/api/kernels/${KERNEL.id}/restart`) {
       mock.restarts++;
@@ -82,6 +104,26 @@ function connection(t, url) {
   t.after(() => k.close());
   return k;
 }
+
+test('session creation omits kernel.id so jupyter_server generates a real kernel', { timeout: 15000 }, async t => {
+  const [mock, url] = await jupyter(t);
+  const k = connection(t, url);
+  await k.ensureReady();
+  assert.equal(mock.sessionBodies.length, 1);
+  assert.equal('id' in mock.sessionBodies[0].kernel, false);
+  assert.equal(mock.sessionBodies[0].kernel.name, KERNEL.name);
+});
+
+test('session creation deletes and recreates a stale session with an empty kernel.id', { timeout: 15000 }, async t => {
+  const [mock, url] = await jupyter(t);
+  mock.staleEmptyKernelOnce = true;
+  const k = connection(t, url);
+  await k.ensureReady();
+  assert.equal(k.isConnected, true);
+  assert.equal(k.kernelId, KERNEL.id);
+  assert.equal(mock.sessions, 2);
+  assert.deepEqual(mock.deletedSessions, ['stale-session']);
+});
 
 test('a failed handshake is retried with the same kernel, without a second session', { timeout: 15000 }, async t => {
   const [mock, url] = await jupyter(t);

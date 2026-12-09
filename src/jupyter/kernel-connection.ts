@@ -12,6 +12,7 @@ import {
 import { log } from '../logging/index.js';
 import { ProxiedJupyterClient } from './client/index.js';
 import { ResponseError } from './client/generated/runtime.js';
+import type { Kernel } from './client/generated/models/Kernel.js';
 import { getProxyAgent } from '../utils/proxy.js';
 
 // Kernel output types
@@ -265,16 +266,29 @@ export class KernelConnection {
     // Create a session which gives us a kernel
     // Map user-facing kernel names to Jupyter kernelspec names
     const kernelSpecName = this.kernelName === 'r' ? 'ir' : this.kernelName;
-    const session = await this.jupyterClient.sessions.create({
+    const create = () => this.jupyterClient.sessions.create({
       session: {
         name: 'colab-cli',
         path: '/colab-cli',
         type: 'console',
-        kernel: { id: '', name: kernelSpecName },
+        // Omit kernel.id so jupyter_server (>=2.21) creates a real kernel
+        // instead of returning a broken session with an empty kernel.id.
+        kernel: { name: kernelSpecName } as Kernel,
       },
     });
 
+    let session = await create();
     if (this._closed) throw new Error('Kernel connection closed');
+
+    if (!session.kernel?.id && session.id) {
+      // Recover from a stale session with an empty kernel.id left behind by an older client.
+      log.warn('Session returned empty kernel.id; deleting stale session and recreating:', session.id);
+      await this.jupyterClient.sessions.delete({ session: session.id });
+      if (this._closed) throw new Error('Kernel connection closed');
+      session = await create();
+      if (this._closed) throw new Error('Kernel connection closed');
+    }
+
     this.kernelId = session.kernel?.id;
     this.sessionId = session.id;
     if (!this.kernelId) {

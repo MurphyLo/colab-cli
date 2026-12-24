@@ -1,11 +1,11 @@
 import fs from 'fs';
 import { UUID } from 'crypto';
 import { z } from 'zod';
-import { Variant } from '../colab/api.js';
-
-const VARIANTS = ['DEFAULT', 'GPU', 'TPU'] as const;
+import { log } from '../logging/index.js';
 import { PROFILE_DIR, SERVERS_FILE } from '../config.js';
 import { isUUID } from '../utils/uuid.js';
+
+const VARIANTS = ['DEFAULT', 'GPU', 'TPU'] as const;
 
 const StoredServerSchema = z.object({
   id: z
@@ -26,18 +26,30 @@ const StoredServerSchema = z.object({
 
 export type StoredServer = z.infer<typeof StoredServerSchema>;
 
-function ensureConfigDir() {
-  fs.mkdirSync(PROFILE_DIR, { recursive: true, mode: 0o700 });
-}
-
 export function listStoredServers(): StoredServer[] {
   try {
     if (!fs.existsSync(SERVERS_FILE)) return [];
-    const data = fs.readFileSync(SERVERS_FILE, 'utf-8');
-    return z.array(StoredServerSchema).parse(JSON.parse(data));
+    const entries = z.array(z.unknown()).parse(JSON.parse(fs.readFileSync(SERVERS_FILE, 'utf-8')));
+    // Parsed one by one: every write starts from this list, so failing as a
+    // whole over one entry would erase the others.
+    return entries.flatMap((entry, index) => {
+      const server = StoredServerSchema.safeParse(entry);
+      if (server.success) return [server.data];
+      log.debug(`Skipping unreadable runtime record ${index}:`, server.error);
+      return [];
+    });
   } catch {
     return [];
   }
+}
+
+function writeServers(servers: StoredServer[]): void {
+  fs.mkdirSync(PROFILE_DIR, { recursive: true, mode: 0o700 });
+  // Replaced atomically: daemons and commands read this file concurrently, and
+  // a reader that finds it half-written would take it for empty.
+  const tmp = `${SERVERS_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(servers, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, SERVERS_FILE);
 }
 
 export function getStoredServer(id: UUID): StoredServer | undefined {
@@ -45,18 +57,16 @@ export function getStoredServer(id: UUID): StoredServer | undefined {
 }
 
 export function storeServer(server: StoredServer): void {
-  ensureConfigDir();
   const existing = listStoredServers().filter((s) => s.id !== server.id);
   existing.push(server);
-  fs.writeFileSync(SERVERS_FILE, JSON.stringify(existing, null, 2), { mode: 0o600 });
+  writeServers(existing);
 }
 
 export function removeStoredServer(id: UUID): boolean {
   const servers = listStoredServers();
   const filtered = servers.filter((s) => s.id !== id);
   if (filtered.length === servers.length) return false;
-  ensureConfigDir();
-  fs.writeFileSync(SERVERS_FILE, JSON.stringify(filtered, null, 2), { mode: 0o600 });
+  writeServers(filtered);
   return true;
 }
 
@@ -65,8 +75,7 @@ export function updateServerNote(id: UUID, note: string | undefined): void {
   const server = servers.find((s) => s.id === id);
   if (!server) throw new Error(`No local record for runtime ${id}.`);
   server.note = note;
-  ensureConfigDir();
-  fs.writeFileSync(SERVERS_FILE, JSON.stringify(servers, null, 2), { mode: 0o600 });
+  writeServers(servers);
 }
 
 export function updateServerToken(
@@ -81,6 +90,5 @@ export function updateServerToken(
   server.token = token;
   server.proxyUrl = proxyUrl;
   server.tokenExpiry = tokenExpiry;
-  ensureConfigDir();
-  fs.writeFileSync(SERVERS_FILE, JSON.stringify(servers, null, 2), { mode: 0o600 });
+  writeServers(servers);
 }

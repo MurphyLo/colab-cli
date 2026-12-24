@@ -1,14 +1,13 @@
 import { createHash, randomUUID, UUID } from 'crypto';
 import {
-  Assignment,
-  ListedAssignment,
+  Runtime,
   Variant,
   Shape,
   variantToMachineType,
   shapeToMachineShape,
   isHighMemOnlyAccelerator,
 } from '../colab/api.js';
-import { ColabClient, ColabRequestError } from '../colab/client.js';
+import { ColabClient } from '../colab/client.js';
 import { log } from '../logging/index.js';
 import { startDaemon, stopDaemon } from '../daemon/lifecycle.js';
 import {
@@ -41,32 +40,26 @@ export class RuntimeManager {
       const server = this.getServerByEndpoint(endpoint);
       if (server) return this.withFreshToken(server);
 
-      const assignment = (await this.list()).find((a) => a.endpoint === endpoint);
-      if (!assignment) {
-        throw new Error(
-          `Runtime ${endpoint} is not active for this account. Run \`colab runtime list\` to see active runtimes.`,
-        );
-      }
-      return this.adopt(assignment);
+      return this.adopt(await this.findActive(endpoint));
     }
 
     const server = this.getLatestServer();
-    const assignments = await this.list();
+    const runtimes = await this.list();
     if (!server) {
-      if (assignments.length === 1 && adoptSole) {
-        return this.adopt(assignments[0]);
+      if (runtimes.length === 1 && adoptSole) {
+        return this.adopt(runtimes[0]);
       }
-      if (assignments.length === 0) {
+      if (runtimes.length === 0) {
         throw new Error(
           'No runtime found. Create one first with `colab runtime create`.',
         );
       }
       throw new Error(
-        `No runtime selected. Active runtimes: ${assignments.map((a) => a.endpoint).join(', ')}. Use --endpoint to specify.`,
+        `No runtime selected. Active runtimes: ${runtimes.map((r) => r.endpoint).join(', ')}. Use --endpoint to specify.`,
       );
     }
 
-    const listed = assignments.find((a) => a.endpoint === server.endpoint);
+    const listed = runtimes.find((r) => r.endpoint === server.endpoint);
     if (listed) {
       return this.withFreshToken(server, listed);
     }
@@ -74,7 +67,7 @@ export class RuntimeManager {
     await stopDaemon(server.id);
     removeStoredServer(server.id);
 
-    const active = assignments.map((a) => a.endpoint);
+    const active = runtimes.map((r) => r.endpoint);
     if (active.length === 0) {
       throw new Error(
         `Runtime ${server.endpoint} is no longer active (stale local record removed). No active runtimes — create one with \`colab runtime create\`.`,
@@ -93,35 +86,21 @@ export class RuntimeManager {
     kernelName?: string;
     note?: string;
   }): Promise<StoredServer> {
-    const id = randomUUID();
     const accelerator = await this.resolveAccelerator(
       options.variant,
       options.accelerator,
     );
     const shape = this.resolveShape(options.variant, accelerator, options.shape);
-    const { assignment } = await this.colabClient.assign(id, {
+    const runtime = await this.colabClient.createRuntime({
       variant: options.variant,
       accelerator,
       shape,
       version: options.version,
     });
 
-    const tokenExpiry = new Date(
-      Date.now() + assignment.runtimeProxyInfo.tokenExpiresInSeconds * 1000,
-    );
-
-    const assignedVariant = (assignment.variant ?? Variant.DEFAULT) as Variant;
     const server: StoredServer = {
-      id,
-      label: `Colab ${variantToMachineType(assignedVariant)}${
-        assignment.accelerator !== 'NONE' ? ` ${assignment.accelerator}` : ''
-      }`,
-      variant: assignedVariant,
-      accelerator: assignment.accelerator,
-      endpoint: assignment.endpoint,
-      proxyUrl: assignment.runtimeProxyInfo.url,
-      token: assignment.runtimeProxyInfo.token,
-      tokenExpiry,
+      ...toServerFields(runtime),
+      id: randomUUID(),
       dateAssigned: new Date(),
       kernelName: options.kernelName ?? 'python3',
       note: options.note,
@@ -136,12 +115,12 @@ export class RuntimeManager {
     const servers = listStoredServers();
     const server = servers.find((s) => s.endpoint === endpoint);
 
-    try {
-      await this.colabClient.unassign(endpoint);
-    } catch (err) {
-      if (!(err instanceof ColabRequestError && err.status === 404)) {
-        throw err;
-      }
+    // Looked up by endpoint every time: the ID of a runtime created in the web
+    // UI may since refer to another VM of the same notebook.
+    const runtime = (await this.list()).find((r) => r.endpoint === endpoint);
+    if (runtime) {
+      await this.colabClient.deleteRuntime(runtime.id);
+    } else {
       log.debug('Runtime already unassigned by backend:', endpoint);
     }
 
@@ -151,29 +130,36 @@ export class RuntimeManager {
     }
   }
 
-  async list(): Promise<ListedAssignment[]> {
-    return this.colabClient.listAssignments();
+  async list(): Promise<Runtime[]> {
+    return this.colabClient.listRuntimes();
+  }
+
+  private async findActive(endpoint: string): Promise<Runtime> {
+    const runtime = (await this.list()).find((r) => r.endpoint === endpoint);
+    if (!runtime) {
+      throw new Error(
+        `Runtime ${endpoint} is not active for this account. Run \`colab runtime list\` to see active runtimes.`,
+      );
+    }
+    return runtime;
   }
 
   /**
    * Best-effort creation time of a runtime: the Jupyter server start time,
    * falling back to the local record for runtimes created by this CLI.
    */
-  async getCreatedAt(assignment: ListedAssignment): Promise<Date | undefined> {
-    const proxy = assignment.runtimeProxyInfo;
-    if (proxy) {
-      try {
-        const status = await this.colabClient.getJupyterStatus(
-          proxy.url,
-          proxy.token,
-          AbortSignal.timeout(5000),
-        );
-        return status.started;
-      } catch (err) {
-        log.debug('Failed to fetch Jupyter status for', assignment.endpoint, err);
-      }
+  async getCreatedAt({ endpoint, proxy }: Runtime): Promise<Date | undefined> {
+    try {
+      const status = await this.colabClient.getJupyterStatus(
+        proxy.url,
+        proxy.token,
+        AbortSignal.timeout(5000),
+      );
+      return status.started;
+    } catch (err) {
+      log.debug('Failed to fetch Jupyter status for', endpoint, err);
     }
-    return this.getServerByEndpoint(assignment.endpoint)?.dateAssigned;
+    return this.getServerByEndpoint(endpoint)?.dateAssigned;
   }
 
   /**
@@ -181,28 +167,17 @@ export class RuntimeManager {
    * can use it. The local id is derived from the endpoint, so concurrent
    * adoptions of one runtime share a record and a daemon.
    */
-  private async adopt(assignment: ListedAssignment): Promise<StoredServer> {
-    const proxy =
-      assignment.runtimeProxyInfo ??
-      (await this.colabClient.refreshConnection(assignment.endpoint));
+  private async adopt(runtime: Runtime): Promise<StoredServer> {
     const server: StoredServer = {
-      id: adoptedServerId(assignment.endpoint),
-      label: `Colab ${variantToMachineType(assignment.variant)}${
-        assignment.accelerator !== 'NONE' ? ` ${assignment.accelerator}` : ''
-      }`,
-      variant: assignment.variant,
-      accelerator: assignment.accelerator,
-      endpoint: assignment.endpoint,
-      proxyUrl: proxy.url,
-      token: proxy.token,
-      tokenExpiry: new Date(Date.now() + proxy.tokenExpiresInSeconds * 1000),
+      ...toServerFields(runtime),
+      id: adoptedServerId(runtime.endpoint),
       // The runtime's own start time keeps adoption from making it the
       // default target over runtimes created more recently.
-      dateAssigned: (await this.getCreatedAt(assignment)) ?? new Date(),
+      dateAssigned: (await this.getCreatedAt(runtime)) ?? new Date(),
       kernelName: 'python3',
     };
     storeServer(server);
-    log.debug('Adopted runtime created outside this CLI:', assignment.endpoint);
+    log.debug('Adopted runtime created outside this CLI:', runtime.endpoint);
     return server;
   }
 
@@ -210,22 +185,19 @@ export class RuntimeManager {
    * Renews a record's proxy token once it has (nearly) expired. Only a running
    * daemon refreshes tokens, so records without one (adopted runtimes, or a
    * daemon that has exited) go stale, and the proxy answers a stale token with
-   * 404. A token from the assignments listing is used when there is one.
+   * 404. `listed` saves the lookup when the caller already has the runtime.
    */
   private async withFreshToken(
     server: StoredServer,
-    listed?: ListedAssignment,
+    listed?: Runtime,
   ): Promise<StoredServer> {
     if (server.tokenExpiry.getTime() - Date.now() > TOKEN_RENEW_MARGIN_MS) {
       return server;
     }
-    const proxy =
-      listed?.runtimeProxyInfo ??
-      (await this.colabClient.refreshConnection(server.endpoint));
-    const tokenExpiry = new Date(Date.now() + proxy.tokenExpiresInSeconds * 1000);
-    updateServerToken(server.id, proxy.token, proxy.url, tokenExpiry);
+    const { proxy } = listed ?? (await this.findActive(server.endpoint));
+    updateServerToken(server.id, proxy.token, proxy.url, proxy.tokenExpiry);
     log.debug('Renewed expired proxy token for', server.endpoint);
-    return { ...server, proxyUrl: proxy.url, token: proxy.token, tokenExpiry };
+    return { ...server, proxyUrl: proxy.url, token: proxy.token, tokenExpiry: proxy.tokenExpiry };
   }
 
   getLatestServer(): StoredServer | undefined {
@@ -252,16 +224,8 @@ export class RuntimeManager {
       return accelerator.toUpperCase();
     }
 
-    const eligibleModels =
-      this.colabClient
-        .getUserInfo()
-        .then(
-          (userInfo) =>
-            userInfo.eligibleAccelerators.find((acc) => acc.variant === variant)
-              ?.models ?? [],
-        );
-
-    const model = (await eligibleModels)[0];
+    const specs = await this.colabClient.listRuntimeSpecs();
+    const model = specs.find((s) => s.eligible && s.key.variant === variant)?.key.accelerator;
     if (!model) {
       throw new Error(
         `No eligible ${variantToMachineType(variant)} accelerators are available for the current account.`,
@@ -295,6 +259,20 @@ export class RuntimeManager {
 
     return Shape.HIGHMEM;
   }
+}
+
+function toServerFields(runtime: Runtime) {
+  return {
+    label: `Colab ${variantToMachineType(runtime.variant)}${
+      runtime.accelerator !== 'NONE' ? ` ${runtime.accelerator}` : ''
+    }`,
+    variant: runtime.variant,
+    accelerator: runtime.accelerator,
+    endpoint: runtime.endpoint,
+    proxyUrl: runtime.proxy.url,
+    token: runtime.proxy.token,
+    tokenExpiry: runtime.proxy.tokenExpiry,
+  };
 }
 
 function adoptedServerId(endpoint: string): UUID {

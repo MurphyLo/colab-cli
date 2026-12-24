@@ -1,4 +1,5 @@
 import * as http from 'http';
+import { log } from '../logging/index.js';
 
 export interface LoopbackHandler {
   handleRequest: (req: http.IncomingMessage, res: http.ServerResponse) => void;
@@ -17,7 +18,15 @@ export class LoopbackServer {
       socket.on('close', () => this.sockets.delete(socket));
     });
     this.server.on('request', (req, res) => {
-      handler.handleRequest(req, res);
+      try {
+        handler.handleRequest(req, res);
+      } catch (err) {
+        // Thrown from here it would be uncaught and abort the login, over a
+        // malformed request that may not even come from the browser.
+        log.debug('Login callback request failed:', err);
+        if (!res.headersSent) res.writeHead(400);
+        res.end('Bad Request');
+      }
     });
   }
 

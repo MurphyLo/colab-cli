@@ -1,5 +1,6 @@
 import { UUID } from 'crypto';
-import { ColabClient } from '../colab/client.js';
+import type { Runtime } from '../colab/api.js';
+import { ColabClient, ColabRequestError } from '../colab/client.js';
 import { log } from '../logging/index.js';
 import {
   isRuntimeReleasedError,
@@ -7,16 +8,25 @@ import {
 } from './release-detection.js';
 import { updateServerToken } from './storage.js';
 
-const REFRESH_MARGIN_MS = 5 * 60 * 1000; // 5 minutes before expiry
-const REFRESH_RETRY_MS = 30_000;
+const CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const CHECK_RETRY_MS = 30_000;
+// Longer than the interval, so a token is replaced at least one check early.
+const REFRESH_MARGIN_MS = 2 * CHECK_INTERVAL_MS;
 
+/**
+ * Checks periodically that the runtime is still assigned, and renews its proxy
+ * token when that is about to expire. The checks do not keep the runtime
+ * alive: the backend decides that from the kernel's activity.
+ */
 export class ConnectionRefresher {
   private timeout?: ReturnType<typeof setTimeout>;
+  private stopped = false;
+  private runtimeId?: string;
   private currentToken: string;
   private currentProxyUrl: string;
 
   constructor(
-    private readonly colabClient: ColabClient,
+    private readonly colabClient: Pick<ColabClient, 'listRuntimes' | 'getRuntime'>,
     private readonly serverId: UUID,
     private readonly endpoint: string,
     token: string,
@@ -37,48 +47,55 @@ export class ConnectionRefresher {
   }
 
   start(): void {
-    this.scheduleRefresh();
+    void this.check();
   }
 
   stop(): void {
-    if (this.timeout) {
-      clearTimeout(this.timeout);
-      this.timeout = undefined;
-    }
+    this.stopped = true;
+    clearTimeout(this.timeout);
   }
 
-  private scheduleRefresh(): void {
-    const msUntilRefresh = this.tokenExpiry.getTime() - REFRESH_MARGIN_MS - Date.now();
-    const delay = Math.max(msUntilRefresh, 0);
-    log.debug(`Next connection refresh in ${Math.round(delay / 1000)}s`);
-
-    this.timeout = setTimeout(() => {
-      this.refresh().catch((err) => {
-        void this.handleRefreshFailure(err);
-      });
-    }, delay);
+  private async check(): Promise<void> {
+    let delay = CHECK_INTERVAL_MS;
+    try {
+      const runtime = await this.fetchRuntime();
+      if (this.stopped) return;
+      if (this.tokenExpiry.getTime() - Date.now() < REFRESH_MARGIN_MS) {
+        this.adoptToken(runtime);
+      }
+    } catch (err) {
+      if (this.stopped) return;
+      if (isRuntimeReleasedError(err)) {
+        log.error('Runtime is no longer assigned:', err);
+        this.stop();
+        await this.onReleased?.(err);
+        return;
+      }
+      log.error('Runtime check failed:', err);
+      delay = CHECK_RETRY_MS;
+    }
+    this.timeout = setTimeout(() => void this.check(), delay);
     this.timeout.unref();
   }
 
-  private async refresh(): Promise<void> {
-    log.debug('Refreshing connection token...');
-    const result = await this.colabClient.refreshConnection(this.endpoint);
-    this.currentToken = result.token;
-    this.currentProxyUrl = result.url;
-    this.tokenExpiry = new Date(Date.now() + result.tokenExpiresInSeconds * 1000);
-    updateServerToken(this.serverId, result.token, result.url, this.tokenExpiry);
-    log.debug('Connection token refreshed, expires:', this.tokenExpiry.toISOString());
-    this.scheduleRefresh();
+  private async fetchRuntime(): Promise<Runtime> {
+    const runtime = this.runtimeId
+      ? await this.colabClient.getRuntime(this.runtimeId)
+      : (await this.colabClient.listRuntimes()).find((r) => r.endpoint === this.endpoint);
+    // The ID of a runtime created in the web UI belongs to its notebook, so
+    // it may have moved on to a new VM.
+    if (runtime?.endpoint !== this.endpoint) {
+      throw new ColabRequestError(`Runtime ${this.endpoint} is not assigned`, 404);
+    }
+    this.runtimeId = runtime.id;
+    return runtime;
   }
 
-  private async handleRefreshFailure(err: unknown): Promise<void> {
-    log.error('Connection refresh failed:', err);
-    if (isRuntimeReleasedError(err)) {
-      this.stop();
-      await this.onReleased?.(err);
-      return;
-    }
-    this.timeout = setTimeout(() => this.scheduleRefresh(), REFRESH_RETRY_MS);
-    this.timeout.unref();
+  private adoptToken({ proxy }: Runtime): void {
+    this.currentToken = proxy.token;
+    this.currentProxyUrl = proxy.url;
+    this.tokenExpiry = proxy.tokenExpiry;
+    updateServerToken(this.serverId, proxy.token, proxy.url, proxy.tokenExpiry);
+    log.debug('Connection token refreshed, expires:', proxy.tokenExpiry.toISOString());
   }
 }

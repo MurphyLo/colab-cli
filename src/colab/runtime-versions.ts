@@ -22,6 +22,20 @@ export interface RuntimeVersionInfo {
 export const RUNTIME_VERSION_INFO: ReadonlyMap<string, RuntimeVersionInfo> =
   new Map([
     [
+      '2026.10',
+      {
+        label: '2026.10',
+        ubuntu: '24.04.5 LTS',
+        python: '3.13.18',
+        numpy: '2.1.3',
+        pytorch: '2.11.0',
+        jax: '0.11.1',
+        tensorflow: '2.21.0 (not included in TPU runtimes)',
+        r: '4.6.1 (2026-06-24) -- "Happy Hop"',
+        julia: '1.12.6',
+      },
+    ],
+    [
       '2026.07',
       {
         label: '2026.07',

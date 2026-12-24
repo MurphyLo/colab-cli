@@ -2,7 +2,6 @@ import chalk from 'chalk';
 import {
   Variant,
   Shape,
-  SubscriptionTier,
   variantToMachineType,
   shapeToMachineShape,
   isHighMemOnlyAccelerator,
@@ -215,19 +214,23 @@ export async function listAvailableRuntimesCommand(
 ): Promise<void> {
   const spinner = createSpinner('Fetching available runtime options...').start();
   try {
-    const userInfo = await colabClient.getUserInfo();
+    const specs = await colabClient.listRuntimeSpecs();
     spinner.stop();
 
-    const supportsHighMem = userInfo.subscriptionTier !== SubscriptionTier.NONE;
-    const available = new Map<string, { variant: Variant; accelerator?: string }>();
-    available.set('CPU', { variant: Variant.DEFAULT });
-    for (const acc of userInfo.eligibleAccelerators) {
-      for (const model of acc.models) {
-        available.set(`${acc.variant}:${model}`, {
-          variant: acc.variant,
-          accelerator: model,
-        });
-      }
+    const available = new Map<string, AvailableOption>();
+    for (const { key, eligible } of specs) {
+      if (!eligible) continue;
+      const isCpu = key.variant === Variant.DEFAULT;
+      const id = isCpu ? 'CPU' : `${key.variant}:${key.accelerator}`;
+      const option = available.get(id) ?? {
+        variant: key.variant,
+        accelerator: isCpu ? undefined : key.accelerator,
+        shapes: [],
+      };
+      // The API calls the only shape of these accelerators standard.
+      option.shapes.push(isHighMemOnlyAccelerator(key.accelerator) ? Shape.HIGHMEM : key.shape);
+      option.shapes.sort((a, b) => a - b);
+      available.set(id, option);
     }
 
     if (isJsonMode()) {
@@ -235,7 +238,7 @@ export async function listAvailableRuntimesCommand(
         label: formatAvailableOptionLabel(option.variant, option.accelerator),
         variant: option.variant,
         accelerator: option.accelerator,
-        shapes: getDisplayShapes(option.variant, option.accelerator, supportsHighMem).map(shapeToMachineShape),
+        shapes: option.shapes.map(shapeToMachineShape),
       }));
       jsonResult({ command: 'runtime.available', options });
       return;
@@ -244,13 +247,8 @@ export async function listAvailableRuntimesCommand(
     console.log(chalk.bold('\nAvailable Runtime Options:'));
 
     for (const option of getPreferredAvailableOptions(available)) {
-      const shapes = getDisplayShapes(
-        option.variant,
-        option.accelerator,
-        supportsHighMem,
-      );
       console.log(
-        `  ${chalk.green('●')} ${formatAvailableOptionLabel(option.variant, option.accelerator)} (${shapes.map(shapeToMachineShape).join(', ')})`,
+        `  ${chalk.green('●')} ${formatAvailableOptionLabel(option.variant, option.accelerator)} (${option.shapes.map(shapeToMachineShape).join(', ')})`,
       );
     }
 
@@ -261,9 +259,15 @@ export async function listAvailableRuntimesCommand(
   }
 }
 
+interface AvailableOption {
+  variant: Variant;
+  accelerator?: string;
+  shapes: Shape[];
+}
+
 function getPreferredAvailableOptions(
-  available: Map<string, { variant: Variant; accelerator?: string }>,
-): Array<{ variant: Variant; accelerator?: string }> {
+  available: Map<string, AvailableOption>,
+): AvailableOption[] {
   const orderedKeys = [
     'CPU',
     `${Variant.GPU}:H100`,
@@ -277,7 +281,7 @@ function getPreferredAvailableOptions(
 
   const ordered = orderedKeys
     .map((key) => available.get(key))
-    .filter((option): option is { variant: Variant; accelerator?: string } => option !== undefined);
+    .filter((option): option is AvailableOption => option !== undefined);
 
   const leftovers = [...available.entries()]
     .filter(([key]) => !orderedKeys.includes(key))
@@ -314,22 +318,6 @@ function formatAvailableOptionLabel(
   }
 
   return `${type} ${accelerator}`;
-}
-
-function getDisplayShapes(
-  variant: Variant,
-  accelerator: string | undefined,
-  supportsHighMem: boolean,
-): Shape[] {
-  if (variant === Variant.DEFAULT) {
-    return supportsHighMem ? [Shape.STANDARD, Shape.HIGHMEM] : [Shape.STANDARD];
-  }
-
-  if (accelerator && isHighMemOnlyAccelerator(accelerator)) {
-    return [Shape.HIGHMEM];
-  }
-
-  return supportsHighMem ? [Shape.STANDARD, Shape.HIGHMEM] : [Shape.STANDARD];
 }
 
 export async function destroyRuntimeCommand(

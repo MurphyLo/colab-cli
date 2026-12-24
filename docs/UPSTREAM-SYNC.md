@@ -4,79 +4,35 @@
 
 上游仓库本地路径：`/Users/lorne/dev26/colab-runtime-2/colab-vscode`
 
+同时参考另一个官方项目 [google-colab-cli](https://github.com/googlecolab/google-colab-cli)（Python），本地路径：`/Users/lorne/dev26/colab-runtime-2/google-colab-cli`。它不是移植来源，只用来核对后端行为。
+
 ---
 
 ## 当前基准
 
-| 项 | 值 |
-|---|---|
-| 基准 commit | `af9192a` build(deps-dev): bump linkify-it from 5.0.1 to 5.0.2 (#651) |
-| 基准日期 | 2026-07-28 |
-| 审查日期 | 2026-07-28 |
-| 上游 HEAD | `af9192a`（与基准一致） |
+| 项 | colab-vscode | google-colab-cli |
+|---|---|---|
+| 基准 commit | `1454c53` test: support 3p test clients for e2e auth (#769) | `8ba63ff` fix(automation): propagate kernel exit codes… (#343) |
+| 基准日期 | 2026-12-18 | 2026-12-15 |
+| 审查日期 | 2026-12-24 | 2026-12-24 |
 
-> 基准已推进至上游 HEAD：截至本次审查的 commit 均已审阅并归类。其中「公共 API 迁移系列」是**已审阅但主动延后**的决策项，记录在下方「待同步变更」中，不因基准推进而丢失。下次审查从 `af9192a` 起 diff 即可。
+> 下次审查从上述 commit 起 diff 即可。
 
 ---
 
 ## 待同步变更
 
-### P0：Colab 公共 API（v2）迁移系列
+### 依赖安全告警（2026-12-24 `npm audit --omit=dev`，未处理）
 
-上游正在把控制面从私有接口（`colab.research.google.com` TFE + `colab.pa.googleapis.com`）迁移到公共 API `https://colaboratory.googleapis.com`。这是自本文档建立以来影响最大的一次上游变更，涉及 11 个 commit：
-
-| commit | 说明 |
-|---|---|
-| `3570773` feat: generate Colab OpenAPI schema (#623) | 引入 v1/v1beta OpenAPI JSON |
-| `a266653` feat: new ColabApiClient with openapi-generator (#626) | openapi-generator 生成 `ColaboratoryApi` + `OperationsApi`，middleware 注入 auth / 错误处理 |
-| `d77df24` chore: move `colab/client.ts` to `colab/client/v1` (#627) | 旧客户端挪到 `v1/`，与 v2 并存 |
-| `eabab9f` feat: migrate `ColabJupyterServerProvider` to public API (#628) | `GetSubscription` 取代 `getUserInfo().subscriptionTier`；新增实验开关 `enable_public_api_vscode` |
-| `8c50022` feat: migrate `getAvailableServerDescriptors` to public API (#630) | `ListRuntimeSpecs` 取代 `getUserInfo().eligibleAccelerators` + 手工拼 highmem |
-| `67e416a` chore: `Subscription.tier` as required (#632) | tier 变必填 |
-| `9d84329` refactor: lift error definitions to `colab/errors.ts` (#636) | 错误类型集中 |
-| `d8952a6` chore: regen with `endpoint` and `ErrorInfo` (#638) | `ConnectionInfo.endpoint` 回填；错误详情结构化 |
-| `3093eb0` feat: regen with `WaitOperation` (#640) | LRO 等待接口 `GET /v1/operations/{id}:wait?timeout=200s` |
-| `32017d0` feat: migrate `assignServer` to `CreateRuntime` (#639) | 分配流程改为 `CreateRuntime` + `WaitOperation` LRO |
-| `a52b48f` chore: regen with `Runtime.version` (#644) | `CreateRuntime` 支持指定 runtime 镜像版本 |
-
-**公共 API 端点（`https://colaboratory.googleapis.com`）**
-
-| 方法 | 路径 | 用途 |
-|---|---|---|
-| GET | `/v1beta/runtimespecs` | 列出可用规格 + `eligible` 标志 |
-| GET | `/v1beta/subscription` | 订阅等级 |
-| GET | `/v1beta/runtimes` | 列出运行时 |
-| POST | `/v1beta/runtimes?requestId=&runtimeId=` | 创建运行时（LRO） |
-| GET/DELETE | `/v1beta/runtimes/{runtime}` | 查询 / 删除运行时 |
-| GET | `/v1/operations/{id}:wait?timeout=200s` | 等待 LRO 完成 |
-
-**已实测（2026-07-28，colab-cli 现有 OAuth 凭据）**
-
-- `runtimespecs` / `subscription` / `runtimes` 三个 GET 均返回 200。
-- 必须带 `X-Colab-Client-Agent: vscode`（colab-cli 的 `COLAB_CLIENT_AGENT_HEADER` 已有），否则 `403 PERMISSION_DENIED / reason: UNKNOWN_CLIENT_AGENT`。
-- 现有 scope `https://www.googleapis.com/auth/colaboratory` 已足够，无需重新授权。
-- 生产实验开关 `enable_public_api_vscode` 当前为 **false**——上游自身尚未放量，v1 路径仍是默认。
-
-**决策：暂不迁移，等上游 `enable_public_api_vscode` 放量后再整体切换。**
-
-不做部分迁移，也不保留 v1/v2 双路径回退——两套路径都要维护，且回退分支平时跑不到，真出问题时兜底的恰恰是没验证过的代码。要切就整体切。下方改造点仅作放量后的实施清单。
-
-**放量后的改造清单**
-
-1. `ListRuntimeSpecs`：直接返回 `{variant, accelerator, shape, eligible}` 组合，可替换 `runtime-manager.ts` 的 `resolveAccelerator()` / `resolveShape()`——后者目前靠 `isHighMemOnlyAccelerator()` 硬编码猜测 highmem 约束，而新 API 已把订阅等级和 highmem 规格算进去了。
-2. `CreateRuntime` + `WaitOperation`：替换现有「GET 拿 xsrfToken → POST assign」两段式流程。错误判定从 HTTP 412/503 + `Outcome` 枚举，改为 `Operation.error.details[].reason`（`TOO_MANY_ACTIVE_RUNTIMES` / `DENYLISTED` / `QUOTA_EXCEEDED_USAGE_TIME`），加速器不可用则是 `code == FAILED_PRECONDITION && accelerator != 'NONE'`。
-3. **ID 语义变更**：runtime ID 由后端分配（`runtimes/{id}`），不再是客户端 UUID。`runtimeId` 若自行指定须符合 RFC1034（1–63 字符、小写字母数字连字符、**必须字母开头**），因此 colab-cli 现有的 `randomUUID()` 不能直接复用。上游已把 `ColabJupyterServer.id`、`ServerStorage` 的类型从 `UUID` 放宽为 `string`；colab-cli 的 `StoredServer.id` 同理需放宽。
-4. **token 过期语义变更**：`ConnectionInfo.expireTime` 是绝对时间戳，取代 v1 的 `tokenExpiresInSeconds` 相对秒数，影响 `token-refresher.ts` / `connection-refresher.ts`。
-5. `ConnectionInfo.endpoint` 仍然回填，端口转发、隧道等基于 endpoint 的代码不受影响。
-6. 公共 API **没有** runtime-proxy-token 刷新端点；刷新连接需改用 `GetRuntime` 重取 `connectionInfo`。上游此处尚未迁移，仍走 v1。
-
-**复查触发条件**：下次审查先查 `https://colab.research.google.com/vscode/experiment-state` 的 `enable_public_api_vscode`。仍为 `false` 则本节整体顺延，无需重新分析。
+- `ws` ≤ 8.22.2（high，GHSA-37g9-w4hg-h9qr）、`qs` ≤ 6.16.0（moderate）：`npm audit fix` 可在现有 semver 范围内修复。
+- `zod` < 4.6.6（high，GHSA-mrhx-c7xc-m3w5）：需要升级到 zod 4（breaking）。上游已在 `5b2ce9f` (#746) 升级。
+- `uuid`：结论同 2026-07-28，不受影响。
 
 ### P3：`5ea91f4` fix: failing `upload file` E2E test (#622)
 
 功能部分：`unassignServer` 前的会话清理抽成 `deleteSessions()`，用 `Promise.allSettled` + 吞异常改为尽力而为；列举 unowned 会话加 3s 超时。
 
-colab-cli 的 `RuntimeManager.destroy()` 目前直接 `unassign`，不做会话清理。CLI 无 VS Code notebook 附着场景，收益有限，可选。
+colab-cli 的 `RuntimeManager.destroy()` 目前直接删除 runtime，不做会话清理。CLI 无 VS Code notebook 附着场景，收益有限，可选。
 
 ---
 
@@ -125,11 +81,53 @@ colab-cli 的 `RuntimeManager.destroy()` 目前直接 `unassign`，不做会话�
 | `e0923e8` fix: make Prettier checks work on Windows (#641) | 构建脚本 | 构建 |
 | `fb86c39` test: update e2e test email selector (#613) | e2e 选择器 | 测试 |
 | `57c92ef` chore: bump `google-auth-library` and `uuid` (#643) | 依赖升级 | 无功能影响 |
+| `4c56dde` / `ae4b0be` / `243a778` / `aed87c6` / `e65ea50` / `3c019de` / `14f04d2` / `eb3f877` / `ddf32b6` / `5671ffb` 系列 | telemetry、任务取消与错误上报 | VS Code telemetry / 任务框架；`5671ffb` 中凭据传播的部分 CLI 语义不变 |
+| `ab4d682` fix: drop kernel input replies when the socket has closed (#684) | socket 关闭时丢弃 input reply | `KernelConnection.sendInputReply` 已检查 readyState，并在恢复后补发 |
+| `3c96ac0` / `ed7dcb6` auth session 系列 (#691/#730) | 刷新期间登出、只存一个 session | CLI 每进程一个 profile，不会并发登出 |
+| `dc7fc3b` / `c19f44f` / `c6924be` 上传系列 (#702/#759/#762) | 并发上传、分块上传、独立临时文件 | `transfer/upload.ts` 已有自己的分块并发实现，临时目录按 transferId 隔离并校验大小 |
+| `fec5349` fix: back off consumption polling (#698) | 用量轮询退避 | CLI 不轮询用量 |
+| `f698fe9` refactor: key Colab servers off `id` (#711) | 用 runtime ID 作键 | CLI 有意以 `endpoint` 为准，见 2026-12-24 同步记录 |
+| `c27a12c` feat: multi select remove server (#738) | 多选删除 | VS Code UI |
+| `d881954` / `7b5eee6` / `90d15c3` / `ded7f53` / `42c1e36` / `9153e8a` / `d238503` | 文件系统 authority、打包、OpenAPI 生成、工具链 | VS Code / 构建 |
+| 2026-08 ~ 2026-12 其余 build/deps/test/docs/ci commits | 版本号、依赖、e2e、README | 无功能影响 |
 | `af9192a` / `9cda526` / `7996763` / `dfead29` / `279bfb1` / `254cdef` / `9a688d4` / `4896141` deps 系列 | linkify-it、fast-uri、js-yaml、markdown-it、ws、undici、form-data、esbuild 等 | 依赖升级 |
 
 ---
 
 ## 已完成的同步
+
+### 2026-12-24 同步公共 API 迁移系列
+
+上游 `enable_public_api_vscode`、`enable_op_credprop_api_vscode` 已全量，且旧路径已删除（#681、#710），满足此前约定的切换条件。整体切换，不保留 v1/v2 双路径。
+
+涉及上游 commit：`3570773` `a266653` `d77df24` `eabab9f` `8c50022` `67e416a` `9d84329` `d8952a6` `3093eb0` `32017d0` `a52b48f`（#623–#644），`0fcb0d8` (#652)、`5734c2b` (#653)、`c98cba5` (#660)、`cfb891f` (#674)、`ece98d7` (#692)、`6ed6d7e` (#705)、`c258a64` (#706)、`83cfd13` (#681)、`2882bf9` (#709)、`ddd48e6` (#710)、`1e60764` (#718)、`96e2358` (#734)。
+
+- 创建 / 列出 / 查询 / 删除运行时、可用规格：改用 `colaboratory.googleapis.com/v1beta`。手写 fetch + zod，没有引入生成的客户端
+- 凭据传播：改用 `POST colab.pa.googleapis.com/v1/credential-propagation:enable`，授权链接从 400 的 `ErrorInfo` 中取
+- 删除 keep-alive 心跳。上游称它已是 no-op，google-colab-cli 也于 2026-09-25 删除（未实测闲置回收行为）。它兼有的释放检测并入 `ConnectionRefresher`（每 5 分钟 `GetRuntime`）
+- `/tun/m/*` 已全部移除
+
+与上游有意不同之处：
+
+- **以 `endpoint` 而非 runtime ID 识别 VM**，ID 不落盘。网页创建的 runtime 的 ID 是 notebook 哈希，回收后重连会以同一 ID 指向新 VM，按旧 ID 删除会误删。`servers.json` 格式因此不变
+- **等待创建时分段轮询**（每次 30s，上限 200s，断线与 5xx 重试），上游是单次 200s
+- **保留 `v1/runtime-proxy-token`** 用于端口转发：公共 API 没有端口参数
+- 保留 `isHighMemOnlyAccelerator`：公共 API 把 H100、L4 等的唯一规格标为 `SHAPE_STANDARD`
+
+验证：用真实账号创建 CPU（含 High-RAM + 指定版本）、exec、resources、端口令牌、凭据传播 dry run、销毁、绕过 CLI 删除后的释放检测。**未验证**：GPU/TPU 创建、配额/并发上限/加速器缺货的真实报错（仅单元测试）、完成授权后的凭据传播。
+
+### 2026-12-24 同步 `6cc7e37` fix: drop stored servers this version cannot read (#704)
+
+- `storage.ts` 逐条解析 `servers.json`。此前任一条无法解析会让整个列表读成空，下次写入即清空全部记录
+- 另将写入改为临时文件 + rename：并发读到写了一半的文件会触发同样的清空
+
+### 2026-12-24 同步 `def5864` fix: answer a malformed redirect instead of throwing (#715)
+
+- `auth/loopback-server.ts`：处理函数抛错时返回 400，不再以未捕获异常中断登录
+
+### 2026-12-24 其他
+
+- `runtime-versions.ts` 增加 `2026.10` 环境信息
 
 ### 2026-07-28 同步 `aa4d563` fix: `removeServer` to call Jupyter `sessions.list` instead of TFE (#646)
 

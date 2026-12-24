@@ -17,7 +17,7 @@ function tempHome(t) {
 /**
  * Runs a snippet against the real RuntimeManager with a fake Colab client, in
  * a fresh process so config resolves the temp HOME. `active` lists the
- * account's runtimes as the assignments API would return them.
+ * account's runtimes as the client would return them.
  */
 function run(home, body) {
   const env = { ...process.env, HOME: home, FORCE_COLOR: '0' };
@@ -26,18 +26,15 @@ function run(home, body) {
   const script = `
     const storage = await import(${JSON.stringify(path.join(BUILD, 'runtime/storage.js'))});
     const { RuntimeManager } = await import(${JSON.stringify(path.join(BUILD, 'runtime/runtime-manager.js'))});
-    const calls = { refresh: [] };
+    const calls = { list: 0, deleted: [] };
     let active = [];
-    const assignment = (endpoint, proxy = true) => ({
-      endpoint, accelerator: 'T4', variant: 'GPU', machineShape: 1,
-      ...(proxy ? { runtimeProxyInfo: { url: 'https://' + endpoint + '.proxy', token: 'tok-' + endpoint, tokenExpiresInSeconds: 3600 } } : {}),
+    const runtime = (endpoint, id = 'id-' + endpoint) => ({
+      id, endpoint, accelerator: 'T4', variant: 'GPU', machineShape: 1,
+      proxy: { url: 'https://' + endpoint + '.proxy', token: 'tok-' + endpoint, tokenExpiry: new Date(Date.now() + 3600_000) },
     });
     const client = {
-      listAssignments: async () => active,
-      refreshConnection: async (endpoint) => {
-        calls.refresh.push(endpoint);
-        return { url: 'https://refreshed.proxy', token: 'refreshed', tokenExpiresInSeconds: 600 };
-      },
+      listRuntimes: async () => { calls.list++; return active; },
+      deleteRuntime: async (id) => { calls.deleted.push(id); },
       getJupyterStatus: async () => ({ started: new Date('2026-01-01T00:00:00Z') }),
     };
     const manager = new RuntimeManager(client);
@@ -51,7 +48,7 @@ function run(home, body) {
 
 test('an explicit endpoint created elsewhere is adopted once with its proxy credentials', (t) => {
   const out = run(tempHome(t), `
-    active = [assignment('web-ep')];
+    active = [runtime('web-ep')];
     const first = await manager.resolveTarget('web-ep');
     const second = await manager.resolveTarget('web-ep');
     console.log(JSON.stringify({ first, second, stored: storage.listStoredServers() }));
@@ -83,7 +80,7 @@ test('an explicit endpoint created elsewhere is adopted once with its proxy cred
 
 test('an explicit endpoint the account no longer has is rejected without a record', (t) => {
   const out = run(tempHome(t), `
-    active = [assignment('other-ep')];
+    active = [runtime('other-ep')];
     const result = await attempt(manager.resolveTarget('gone-ep'));
     console.log(JSON.stringify({ result, stored: storage.listStoredServers().length }));
   `);
@@ -91,24 +88,26 @@ test('an explicit endpoint the account no longer has is rejected without a recor
   assert.equal(out.stored, 0);
 });
 
-test('adoption fetches a proxy token when the listing has none', (t) => {
+test('destroy resolves the endpoint afresh, so a reused notebook ID is not deleted', (t) => {
   const out = run(tempHome(t), `
-    active = [assignment('bare-ep', false)];
-    const server = await manager.resolveTarget('bare-ep');
-    console.log(JSON.stringify({ server, refresh: calls.refresh }));
+    active = [runtime('old-vm', 'notebook')];
+    await manager.resolveTarget('old-vm');
+    active = [runtime('new-vm', 'notebook')];
+    await manager.destroy('old-vm');
+    const afterGone = [...calls.deleted];
+    await manager.destroy('new-vm');
+    console.log(JSON.stringify({ afterGone, deleted: calls.deleted, stored: storage.listStoredServers().length }));
   `);
-  assert.deepEqual(out.refresh, ['bare-ep']);
-  assert.equal(out.server.proxyUrl, 'https://refreshed.proxy');
-  assert.equal(out.server.token, 'refreshed');
+  assert.deepEqual(out, { afterGone: [], deleted: ['notebook'], stored: 0 });
 });
 
 test('without an endpoint or local records, only a sole active runtime is adopted', (t) => {
   const out = run(tempHome(t), `
-    active = [assignment('a'), assignment('b')];
+    active = [runtime('a'), runtime('b')];
     const several = await attempt(manager.resolveTarget());
     active = [];
     const none = await attempt(manager.resolveTarget());
-    active = [assignment('solo')];
+    active = [runtime('solo')];
     const refused = await attempt(manager.resolveTarget(undefined, { adoptSole: false }));
     const storedAfterRefusal = storage.listStoredServers().length;
     const sole = await manager.resolveTarget();
@@ -130,25 +129,27 @@ const STORED = `{
 test('an expired token on a named record is renewed and saved', (t) => {
   const out = run(tempHome(t), `
     storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() - 1000) });
+    active = [runtime('cli-ep')];
     const server = await manager.resolveTarget('cli-ep');
-    console.log(JSON.stringify({ server, stored: storage.listStoredServers()[0], refresh: calls.refresh }));
+    active = [];
+    storage.updateServerToken(server.id, 'old', 'https://cli.proxy', new Date(0));
+    const gone = await attempt(manager.resolveTarget('cli-ep'));
+    console.log(JSON.stringify({ server, gone }));
   `);
-  assert.deepEqual(out.refresh, ['cli-ep']);
-  for (const s of [out.server, out.stored]) {
-    assert.equal(s.token, 'refreshed');
-    assert.equal(s.proxyUrl, 'https://refreshed.proxy');
-    assert.ok(new Date(s.tokenExpiry) > new Date());
-  }
+  assert.equal(out.server.token, 'tok-cli-ep');
+  assert.equal(out.server.proxyUrl, 'https://cli-ep.proxy');
+  assert.ok(new Date(out.server.tokenExpiry) > new Date());
+  assert.match(out.gone.error, /Runtime cli-ep is not active/);
 });
 
 test('an expired token on the default record is renewed from the listing', (t) => {
   const out = run(tempHome(t), `
     storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() + 30_000) });
-    active = [assignment('cli-ep')];
+    active = [runtime('cli-ep')];
     const server = await manager.resolveTarget();
-    console.log(JSON.stringify({ server, stored: storage.listStoredServers()[0], refresh: calls.refresh }));
+    console.log(JSON.stringify({ server, stored: storage.listStoredServers()[0], lists: calls.list }));
   `);
-  assert.deepEqual(out.refresh, []);
+  assert.equal(out.lists, 1);
   assert.equal(out.server.token, 'tok-cli-ep');
   assert.equal(out.stored.token, 'tok-cli-ep');
   assert.equal(out.stored.proxyUrl, 'https://cli-ep.proxy');
@@ -157,12 +158,12 @@ test('an expired token on the default record is renewed from the listing', (t) =
 test('a token that is still valid is left alone', (t) => {
   const out = run(tempHome(t), `
     storage.storeServer({ ...${STORED}, tokenExpiry: new Date(Date.now() + 600_000) });
-    active = [assignment('cli-ep')];
+    active = [runtime('cli-ep')];
     const named = await manager.resolveTarget('cli-ep');
     const fallback = await manager.resolveTarget();
-    console.log(JSON.stringify({ tokens: [named.token, fallback.token, storage.listStoredServers()[0].token], refresh: calls.refresh }));
+    console.log(JSON.stringify({ tokens: [named.token, fallback.token, storage.listStoredServers()[0].token] }));
   `);
-  assert.deepEqual(out, { tokens: ['old', 'old', 'old'], refresh: [] });
+  assert.deepEqual(out, { tokens: ['old', 'old', 'old'] });
 });
 
 test('adopting an older runtime does not replace a newer local default', (t) => {
@@ -172,10 +173,26 @@ test('adopting an older runtime does not replace a newer local default', (t) => 
       accelerator: 'T4', endpoint: 'cli-ep', proxyUrl: 'https://cli.proxy', token: 't',
       tokenExpiry: new Date(0), dateAssigned: new Date('2026-06-01T00:00:00Z'), kernelName: 'python3',
     });
-    active = [assignment('cli-ep'), assignment('web-ep')];
+    active = [runtime('cli-ep'), runtime('web-ep')];
     await manager.resolveTarget('web-ep');
     const fallback = await manager.resolveTarget();
     console.log(JSON.stringify({ fallback: fallback.endpoint, stored: storage.listStoredServers().length }));
   `);
   assert.deepEqual(out, { fallback: 'cli-ep', stored: 2 });
+});
+
+test('an unreadable record costs only itself', (t) => {
+  const out = run(tempHome(t), `
+    const fs = await import('node:fs');
+    const { SERVERS_FILE } = await import(${JSON.stringify(path.join(BUILD, 'config.js'))});
+    storage.storeServer({ ...${STORED}, tokenExpiry: new Date(0) });
+    const raw = JSON.parse(fs.readFileSync(SERVERS_FILE, 'utf-8'));
+    fs.writeFileSync(SERVERS_FILE, JSON.stringify([{ id: 'not-a-uuid' }, ...raw]));
+    const read = storage.listStoredServers().map((s) => s.endpoint);
+    active = [runtime('web-ep')];
+    await manager.resolveTarget('web-ep');
+    const files = fs.readdirSync((await import('node:path')).dirname(SERVERS_FILE));
+    console.log(JSON.stringify({ read, after: storage.listStoredServers().map((s) => s.endpoint), files }));
+  `);
+  assert.deepEqual(out, { read: ['cli-ep'], after: ['cli-ep', 'web-ep'], files: ['servers.json'] });
 });

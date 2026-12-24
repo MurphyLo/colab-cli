@@ -4,6 +4,7 @@ import { Command, Option } from 'commander';
 import {
   COLAB_API_DOMAIN,
   COLAB_GAPI_DOMAIN,
+  COLAB_PUBLIC_API_DOMAIN,
   DRIVEFS_CLIENT_ID,
   LOGIN_COMMAND,
   OAUTH_CLIENT_ID,
@@ -118,6 +119,7 @@ async function ensureInitialized(): Promise<void> {
   colabClient = new ColabClient(
     new URL(COLAB_API_DOMAIN),
     new URL(COLAB_GAPI_DOMAIN),
+    new URL(COLAB_PUBLIC_API_DOMAIN),
     () => authManager.getAccessToken(),
     () => authManager.logout(),
   );

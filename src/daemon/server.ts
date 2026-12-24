@@ -9,11 +9,10 @@ import { AuthManager } from '../auth/auth-manager.js';
 import { AuthType } from '../colab/api.js';
 import { ColabClient, ColabRequestError } from '../colab/client.js';
 import { KernelConnection, type ExecutionRecovery, type KernelOutput } from '../jupyter/kernel-connection.js';
-import { KeepAlive } from '../runtime/keep-alive.js';
 import { ConnectionRefresher } from '../runtime/connection-refresher.js';
 import { getStoredServer, removeStoredServer } from '../runtime/storage.js';
 import { formatRuntimeReleasedMessage } from '../runtime/release-detection.js';
-import { COLAB_API_DOMAIN, COLAB_GAPI_DOMAIN, CONFIG_DIR } from '../config.js';
+import { COLAB_API_DOMAIN, COLAB_GAPI_DOMAIN, COLAB_PUBLIC_API_DOMAIN, CONFIG_DIR } from '../config.js';
 import type { ClientMessage, ServerMessage, ShellStatus } from './protocol.js';
 import { encode } from './protocol.js';
 import { ExecutionStore } from './execution-store.js';
@@ -164,6 +163,7 @@ async function main() {
   const colabClient = new ColabClient(
     new URL(COLAB_API_DOMAIN),
     new URL(COLAB_GAPI_DOMAIN),
+    new URL(COLAB_PUBLIC_API_DOMAIN),
     () => authManager.getAccessToken(),
     () => authManager.logout(),
   );
@@ -249,30 +249,20 @@ async function main() {
     }
     forwardState.sessions.clear();
     kernel.close();
-    keepAlive.stop();
     refresher.stop();
     socketServer?.close();
     cleanupFiles();
     process.exit(0);
   };
 
-  const handleRuntimeReleased = async (
-    source: 'connection-refresh' | 'keep-alive',
-    error: ColabRequestError,
-  ): Promise<void> => {
+  const handleRuntimeReleased = (error: ColabRequestError): void => {
     if (runtimeReleaseHandled || shuttingDown) return;
     runtimeReleaseHandled = true;
     console.error(
-      `Runtime release detected: source=${source} endpoint=${server.endpoint} status=${error.status}`,
+      `Runtime release detected: endpoint=${server.endpoint} status=${error.status}`,
     );
     shutdown(formatRuntimeReleasedMessage(server.endpoint));
   };
-
-  const keepAlive = new KeepAlive(
-    colabClient,
-    server.endpoint,
-    (error) => handleRuntimeReleased('keep-alive', error),
-  );
 
   const refresher = new ConnectionRefresher(
     colabClient,
@@ -281,7 +271,7 @@ async function main() {
     server.token,
     server.proxyUrl,
     server.tokenExpiry,
-    (error) => handleRuntimeReleased('connection-refresh', error),
+    handleRuntimeReleased,
   );
 
   const propagateCredentialsOrThrow = async (authType: AuthType): Promise<void> => {
@@ -519,7 +509,6 @@ async function main() {
 
   process.on('SIGTERM', () => shutdown());
   process.on('SIGINT', () => shutdown());
-  keepAlive.start();
   refresher.start();
 
   // The daemon stays alive as long as the socket server runs. Kernel failure

@@ -1,23 +1,9 @@
 import { z } from 'zod';
 
-export enum SubscriptionState {
-  UNSUBSCRIBED = 1,
-  RECURRING = 2,
-  NON_RECURRING = 3,
-  PENDING_ACTIVATION = 4,
-  DECLINED = 5,
-}
-
 export enum SubscriptionTier {
   NONE = 0,
   PRO = 1,
   PRO_PLUS = 2,
-}
-
-enum ColabSubscriptionTier {
-  UNKNOWN = 0,
-  PRO = 1,
-  VERY_PRO = 2,
 }
 
 const COLAB_GAPI_SUB_TIERS = [
@@ -28,20 +14,11 @@ const COLAB_GAPI_SUB_TIERS = [
 ] as const;
 type ColabGapiSubscriptionTier = (typeof COLAB_GAPI_SUB_TIERS)[number];
 
-export enum Outcome {
-  UNDEFINED_OUTCOME = 0,
-  QUOTA_DENIED_REQUESTED_VARIANTS = 1,
-  QUOTA_EXCEEDED_USAGE_TIME = 2,
-  SUCCESS = 4,
-  DENYLISTED = 5,
-}
-
 export enum Variant {
   DEFAULT = 'DEFAULT',
   GPU = 'GPU',
   TPU = 'TPU',
 }
-const VARIANTS = ['DEFAULT', 'GPU', 'TPU'] as const;
 
 const COLAB_GAPI_VARIANTS = [
   'VARIANT_UNSPECIFIED',
@@ -55,27 +32,20 @@ export enum Shape {
   HIGHMEM = 1,
 }
 
-const COLAB_GAPI_SHAPES = [
-  'SHAPE_UNSPECIFIED',
-  'SHAPE_DEFAULT',
-  'SHAPE_HIGH_MEM',
-] as const;
-type ColabGapiShape = (typeof COLAB_GAPI_SHAPES)[number];
-
 export enum AuthType {
   DFS_EPHEMERAL = 'dfs_ephemeral',
   AUTH_USER_EPHEMERAL = 'auth_user_ephemeral',
 }
+export const AUTH_TYPE_TO_API = {
+  [AuthType.DFS_EPHEMERAL]: 'ACCESS_TOKEN_TYPE_DFS_EPHEMERAL',
+  [AuthType.AUTH_USER_EPHEMERAL]: 'ACCESS_TOKEN_TYPE_AUTH_USER_EPHEMERAL',
+} as const;
 export const AUTH_TYPE_VALUES = ['dfs_ephemeral', 'auth_user_ephemeral'] as const;
 
-function normalizeSubTier(
-  tier: ColabSubscriptionTier | ColabGapiSubscriptionTier,
-): SubscriptionTier {
+function normalizeSubTier(tier: ColabGapiSubscriptionTier): SubscriptionTier {
   switch (tier) {
-    case ColabSubscriptionTier.PRO:
     case 'SUBSCRIPTION_TIER_PRO':
       return SubscriptionTier.PRO;
-    case ColabSubscriptionTier.VERY_PRO:
     case 'SUBSCRIPTION_TIER_PRO_PLUS':
       return SubscriptionTier.PRO_PLUS;
     default:
@@ -83,22 +53,11 @@ function normalizeSubTier(
   }
 }
 
-function normalizeGapiSubTier(tier: ColabGapiSubscriptionTier): SubscriptionTier {
-  return normalizeSubTier(tier);
-}
-
 function normalizeVariant(variant: ColabGapiVariant): Variant {
   switch (variant) {
     case 'VARIANT_GPU': return Variant.GPU;
     case 'VARIANT_TPU': return Variant.TPU;
     case 'VARIANT_UNSPECIFIED': return Variant.DEFAULT;
-  }
-}
-
-function normalizeShape(shape: ColabGapiShape): Shape {
-  switch (shape) {
-    case 'SHAPE_HIGH_MEM': return Shape.HIGHMEM;
-    default: return Shape.STANDARD;
   }
 }
 
@@ -110,19 +69,13 @@ export const Accelerator = z.object({
     .transform((models) => models ?? []),
 });
 
-export const UserInfoSchema = z.object({
+export const ConsumptionUserInfoSchema = z.object({
   subscriptionTier: z
     .enum(COLAB_GAPI_SUB_TIERS)
-    .transform(normalizeGapiSubTier),
-  paidComputeUnitsBalance: z.number().optional(),
+    .transform(normalizeSubTier),
+  paidComputeUnitsBalance: z.number(),
   eligibleAccelerators: z.array(Accelerator),
   ineligibleAccelerators: z.array(Accelerator),
-});
-export type UserInfo = z.infer<typeof UserInfoSchema>;
-
-export const ConsumptionUserInfoSchema = UserInfoSchema.required({
-  paidComputeUnitsBalance: true,
-}).extend({
   consumptionRateHourly: z.number(),
   assignmentsCount: z.number(),
   freeCcuQuotaInfo: z
@@ -145,29 +98,6 @@ export const ConsumptionUserInfoSchema = UserInfoSchema.required({
 });
 export type ConsumptionUserInfo = z.infer<typeof ConsumptionUserInfoSchema>;
 
-export const GetAssignmentResponseSchema = z
-  .object({
-    acc: z.string().toUpperCase(),
-    nbh: z.string(),
-    p: z.boolean(),
-    token: z.string(),
-    variant: z.enum(VARIANTS),
-  })
-  .transform(({ acc, nbh, p, token, ...rest }) => ({
-    ...rest,
-    accelerator: acc,
-    notebookIdHash: nbh,
-    shouldPromptRecaptcha: p,
-    xsrfToken: token,
-  }));
-export type GetAssignmentResponse = z.infer<typeof GetAssignmentResponseSchema>;
-
-export const RuntimeProxyInfoSchema = z.object({
-  token: z.string(),
-  tokenExpiresInSeconds: z.number(),
-  url: z.string(),
-});
-
 const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 
 export const RuntimeProxyTokenSchema = z
@@ -188,63 +118,114 @@ export const RuntimeProxyTokenSchema = z
   });
 export type RuntimeProxyToken = z.infer<typeof RuntimeProxyTokenSchema>;
 
-export const PostAssignmentResponseSchema = z.object({
-  accelerator: z.string().toUpperCase().optional(),
-  endpoint: z.string().optional(),
-  fit: z.number().optional(),
-  allowedCredentials: z.boolean().optional(),
-  sub: z.nativeEnum(SubscriptionState).optional(),
-  subTier: z.nativeEnum(ColabSubscriptionTier).transform(normalizeSubTier).optional(),
-  outcome: z.nativeEnum(Outcome).optional(),
-  variant: z.preprocess((val) => {
-    if (typeof val === 'number') {
-      switch (val) {
-        case 0: return Variant.DEFAULT;
-        case 1: return Variant.GPU;
-        case 2: return Variant.TPU;
-      }
-    }
-    return val;
-  }, z.enum(VARIANTS).optional()),
-  machineShape: z.nativeEnum(Shape).optional(),
-  runtimeProxyInfo: RuntimeProxyInfoSchema.optional(),
-});
-export type PostAssignmentResponse = z.infer<typeof PostAssignmentResponseSchema>;
+// ---------------------------------------------------------------------------
+// Colab public API (colaboratory.googleapis.com)
+// ---------------------------------------------------------------------------
 
-export const ListedAssignmentSchema = z.object({
-  endpoint: z.string(),
+const VARIANT_FROM_API = {
+  VARIANT_CPU: Variant.DEFAULT,
+  VARIANT_GPU: Variant.GPU,
+  VARIANT_TPU: Variant.TPU,
+} as const;
+export const VARIANT_TO_API = {
+  [Variant.DEFAULT]: 'VARIANT_CPU',
+  [Variant.GPU]: 'VARIANT_GPU',
+  [Variant.TPU]: 'VARIANT_TPU',
+} as const;
+export const SHAPE_TO_API = {
+  [Shape.STANDARD]: 'SHAPE_STANDARD',
+  [Shape.HIGHMEM]: 'SHAPE_HIGHMEM',
+} as const;
+
+const RuntimeSpecKeySchema = z.object({
+  variant: z
+    .string()
+    .transform((v) => VARIANT_FROM_API[v as keyof typeof VARIANT_FROM_API] ?? Variant.DEFAULT),
+  /** `NONE` for CPU runtimes. */
   accelerator: z.string().toUpperCase(),
-  variant: z.enum(COLAB_GAPI_VARIANTS).transform(normalizeVariant),
-  machineShape: z.enum(COLAB_GAPI_SHAPES).transform(normalizeShape),
-  runtimeProxyInfo: RuntimeProxyTokenSchema.optional(),
+  shape: z
+    .string()
+    .transform((s) => (s === SHAPE_TO_API[Shape.HIGHMEM] ? Shape.HIGHMEM : Shape.STANDARD)),
 });
-export type ListedAssignment = z.infer<typeof ListedAssignmentSchema>;
 
-export const ListedAssignmentsSchema = z.object({
-  assignments: z
-    .array(ListedAssignmentSchema)
+export const RuntimeSpecsSchema = z.object({
+  runtimeSpecs: z
+    .array(z.object({ key: RuntimeSpecKeySchema, eligible: z.boolean().optional() }))
     .optional()
-    .transform((assignments) => assignments ?? []),
+    .transform((specs) => specs ?? []),
 });
-export type ListedAssignments = z.infer<typeof ListedAssignmentsSchema>;
+export type RuntimeSpec = z.infer<typeof RuntimeSpecsSchema>['runtimeSpecs'][number];
 
-export const AssignmentSchema = PostAssignmentResponseSchema.omit({
-  outcome: true,
-})
-  .required({
-    accelerator: true,
-    endpoint: true,
-    variant: true,
-    machineShape: true,
-    runtimeProxyInfo: true,
+const RUNTIME_NAME_PREFIX = 'runtimes/';
+
+export const RuntimeSchema = z
+  .object({
+    name: z.string(),
+    runtimeSpec: RuntimeSpecKeySchema,
+    connectionInfo: z.object({
+      endpoint: z.string(),
+      url: z.string(),
+      token: z.string(),
+      expireTime: z.coerce.date(),
+    }),
   })
-  .transform(({ fit, sub, subTier, ...rest }) => ({
-    ...rest,
-    idleTimeoutSec: fit,
-    subscriptionState: sub,
-    subscriptionTier: subTier,
+  .transform(({ name, runtimeSpec, connectionInfo }) => ({
+    /**
+     * The public API's resource ID. It is the notebook's hash for runtimes
+     * created in the Colab web UI, so it can outlive a VM and come back with
+     * a different `endpoint`. The endpoint is what identifies a VM.
+     */
+    id: name.startsWith(RUNTIME_NAME_PREFIX) ? name.slice(RUNTIME_NAME_PREFIX.length) : name,
+    endpoint: connectionInfo.endpoint,
+    variant: runtimeSpec.variant,
+    accelerator: runtimeSpec.accelerator,
+    machineShape: runtimeSpec.shape,
+    proxy: {
+      url: connectionInfo.url,
+      token: connectionInfo.token,
+      tokenExpiry: connectionInfo.expireTime,
+    },
   }));
-export type Assignment = z.infer<typeof AssignmentSchema>;
+export type Runtime = z.infer<typeof RuntimeSchema>;
+
+export const ListRuntimesResponseSchema = z.object({
+  runtimes: z
+    .array(z.record(z.string(), z.unknown()))
+    .optional()
+    .transform((runtimes) =>
+      (runtimes ?? [])
+        // Not connectable (yet), so there is nothing to show or act on.
+        .filter((r) => r.name && r.connectionInfo)
+        .map((r) => RuntimeSchema.parse(r)),
+    ),
+});
+
+const ErrorDetailSchema = z
+  .object({
+    reason: z.string().optional(),
+    metadata: z.record(z.string(), z.string()).optional(),
+  })
+  // A detail of another type may use these names differently.
+  .catch({});
+
+/** `google.rpc.Status`, the error of a long-running operation. */
+const StatusSchema = z.object({
+  code: z.number().optional(),
+  message: z.string().optional(),
+  details: z.array(ErrorDetailSchema).optional(),
+});
+export type OperationStatus = z.infer<typeof StatusSchema>;
+
+export const CreateRuntimeOperationSchema = z.object({
+  name: z.string().optional(),
+  done: z.boolean().optional(),
+  error: StatusSchema.optional(),
+  response: RuntimeSchema.optional(),
+});
+export type CreateRuntimeOperation = z.infer<typeof CreateRuntimeOperationSchema>;
+
+/** The JSON body of a failed Google API request. */
+export const ApiErrorBodySchema = z.object({ error: StatusSchema });
 
 export const KernelSchema = z
   .object({
@@ -261,16 +242,11 @@ export const KernelSchema = z
   }));
 export type Kernel = z.infer<typeof KernelSchema>;
 
-export const CredentialsPropagationResultSchema = z
-  .object({
-    success: z.boolean(),
-    unauthorized_redirect_uri: z.string().optional(),
-  })
-  .transform(({ unauthorized_redirect_uri, ...rest }) => ({
-    ...rest,
-    unauthorizedRedirectUri: unauthorized_redirect_uri,
-  }));
-export type CredentialsPropagationResult = z.infer<typeof CredentialsPropagationResultSchema>;
+export interface CredentialsPropagationResult {
+  success: boolean;
+  /** Where the user grants consent, when that is what is missing. */
+  unauthorizedRedirectUri?: string;
+}
 
 /** Information about memory usage on a Colab runtime. */
 export const MemorySchema = z

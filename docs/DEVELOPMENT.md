@@ -38,7 +38,7 @@ colab-cli/
 │   │
 │   ├── colab/                       # Colab REST API 层
 │   │   ├── api.ts                   # Zod schema + 类型定义
-│   │   ├── client.ts                # ColabClient：assign/unassign/refresh/keepalive
+│   │   ├── client.ts                # ColabClient：运行时创建/查询/删除、端口令牌、凭据传播、用量
 │   │   └── headers.ts               # HTTP header 常量
 │   │
 │   ├── auth/                        # OAuth2 认证
@@ -62,7 +62,6 @@ colab-cli/
 │   │
 │   ├── runtime/
 │   │   ├── runtime-manager.ts       # 生命周期管理（create/destroy/list + 守护进程调度）
-│   │   ├── keep-alive.ts            # 5 分钟心跳（由守护进程运行）
 │   │   ├── connection-refresher.ts  # 过期前 5 分钟刷新代理令牌（由守护进程运行）
 │   │   └── storage.ts               # 文件存储 (~/.config/colab-cli/servers.json)
 │   │
@@ -118,8 +117,8 @@ colab-cli/
 │ CLI 命令    │ ────────────> │ 守护进程 (daemon) │ ═══════════> │ Colab Kernel    │
 │ exec / ... │ <──────────── │                  │ <═══════════ │ (Runtime Proxy) │
 └────────────┘   NDJSON      │  KernelConnection│              └─────────────────┘
-                              │  KeepAlive       │
-                              │  TokenRefresher  │
+                              │  Connection-     │
+                              │    Refresher     │
 ┌────────────┐   REST        │                  │
 │ CLI 命令    │ ────────────> │ (透传到 Colab)    │
 │ create/    │ <──────────── │                  │
@@ -128,6 +127,7 @@ colab-cli/
                                      │  REST
                                      ▼
                     ┌──────────────────────────────────────────┐
+                    │ 公共 API (colaboratory.googleapis.com)    │
                     │ Colab API (colab.research.google.com)    │
                     │ Colab GAPI (colab.pa.googleapis.com)     │
                     └──────────────────────────────────────────┘
@@ -135,25 +135,28 @@ colab-cli/
 
 **核心设计**：CLI 命令是短暂进程，守护进程是长驻后台进程。WebSocket 长连接由守护进程持有，CLI 命令通过 Unix Socket 与守护进程通信，从而复用同一条 WebSocket 连接。
 
-### 两个域名的职责区分
+### 三个域名的职责区分
 
 | 域名 | 用途 | 认证方式 |
 |---|---|---|
-| `colab.research.google.com` | 传统 API：assign/unassign、keep-alive、session 列表、credentials propagation | Bearer token + `authuser=0` |
-| `colab.pa.googleapis.com` | GAPI：user-info、list assignments、refresh connection token | Bearer token |
+| `colaboratory.googleapis.com` | 公共 API：运行时的创建、列出、查询、删除，可用规格 | Bearer token + `X-Colab-Client-Agent` |
+| `colab.pa.googleapis.com` | GAPI：用量（user-info）、非 Jupyter 端口的代理令牌、credentials propagation | Bearer token |
+| `colab.research.google.com` | 仅 `vscode/experiment-state`（可用的 runtime 版本列表） | 无需认证 |
 
-传统 API 返回的 JSON 有 XSSI 前缀 `)]}'\n`，`ColabClient.issueRequest` 会自动 strip。
+`/tun/m/*` 端点已不再使用。
+
+`colab.research.google.com` 返回的 JSON 有 XSSI 前缀 `)]}'\n`，`ColabClient.issueRequest` 会自动 strip。
 
 ### 代理令牌（Proxy Token）
 
-assign 成功后返回 `runtimeProxyInfo: { url, token, tokenExpiresInSeconds }`。后续对 runtime proxy 的所有 REST 和 WebSocket 请求都需要在 header 中带上：
+创建或查询运行时会返回 `connectionInfo: { endpoint, url, token, expireTime }`（`api.ts` 归一化为 `Runtime.proxy`）。后续对 runtime proxy 的所有 REST 和 WebSocket 请求都需要在 header 中带上：
 
 ```
 X-Colab-Runtime-Proxy-Token: <token>
-X-Colab-Client-Agent: cli
+X-Colab-Client-Agent: vscode
 ```
 
-令牌有时效（通常 1 小时），由守护进程中的 `ConnectionRefresher` 在过期前 5 分钟通过 `ColabClient.refreshConnection()` 刷新。
+令牌有时效（通常 1 小时），由守护进程中的 `ConnectionRefresher` 刷新：它每 5 分钟调用一次 `ColabClient.getRuntime()`，剩余有效期不足 10 分钟时换用返回的新令牌。
 
 ---
 
@@ -176,8 +179,7 @@ runtime create
          │
          ├── 快速探测：若 socket 已被另一守护进程占用，直接退出
          ├── 初始化 AuthManager、ColabClient
-         ├── 启动 KeepAlive (5 min REST 心跳)
-         ├── 启动 ConnectionRefresher (代理令牌刷新)
+         ├── 启动 ConnectionRefresher (每 5 min 检查 runtime 是否仍被分配，并刷新代理令牌)
          ├── 创建 KernelConnection 并发起 kernel.connect()（fire-and-forget）
          ├── 原子地 claim Unix Socket（claimSocket）
          │     ├── listen() 成功 → 通过
@@ -338,15 +340,15 @@ ELAPSED 列显示执行时长：运行中取 `now - startedAt`，已完成取 `f
 | `exec` | `DaemonClient.connect()` 检测守护进程是否运行，未运行则自动 `startDaemon()` |
 | `runtime resources` | `ColabClient.getResources(proxyUrl, token)` 查询 runtime 的 RAM / 磁盘 / GPU 使用情况 |
 | `runtime restart` | 通过 IPC 发送 `restart` 命令，守护进程内部重启 kernel。重启期间 `KernelConnection.isRestarting` 为 `true` |
-| `runtime destroy` | `RuntimeManager.destroy()` 调用 `stopDaemon(serverId)`（协议优先：发 `shutdown` 让守护进程自清理；socket 不可达或 5s 内未退出时回退 SIGTERM），然后 unassign |
+| `runtime destroy` | `RuntimeManager.destroy()` 调用 `stopDaemon(serverId)`（协议优先：发 `shutdown` 让守护进程自清理；socket 不可达或 5s 内未退出时回退 SIGTERM）。在此之前先按 endpoint 列出并 `DeleteRuntime` |
 | Kernel WebSocket 断开 | 保留 kernel/session 与执行 handler，持续重连（退避上限 30s）。执行标记为 reconnecting / unknown，仅收到原执行的 execute_reply + idle 才完成；不通过探测结果推断执行结局，不重发代码。详见 [网络恢复](NETWORK-RECOVERY.md) |
 | Terminal WebSocket 断开 | 持续重连，shell list 显示 reconnecting；先发送原 tmux 会话的重附着命令，再接受输入。断线输入明确失败 |
 | kernel 崩溃（segfault、`os._exit`） | Colab 自动重启 kernel → 新 kernel 发送 `status: starting` → `KernelConnection.handleMessage()` 检测到后 abort 活跃的 `executeAndStream` generator → `runExecution()` catch 调用 `store.fail()` → `crashed` 状态。参见 §4.7 |
 | 系统重启 | `.pid` / `.sock` 文件残留。`isDaemonRunning()` 以 socket 可达性为判据返回 false → `startDaemon()` spawn 新守护进程 → `claimSocket()` 发现 socket 文件为 stale 后 unlink 并 listen |
 
-**何时退出**：守护进程仅在以下场景退出：(1) 收到 SIGTERM/SIGINT；(2) auth 不可用或目标 server 不存在（启动期）；(3) 启动时 socket 已被另一守护进程占用；(4) `ConnectionRefresher` 或 `KeepAlive` 收到 404 NOT_FOUND（runtime 被后端回收），此时删除本地 server 记录并退出。kernel 失败、kernel WebSocket 断开、单个 shell 关闭都不会触发退出。
+**何时退出**：守护进程仅在以下场景退出：(1) 收到 SIGTERM/SIGINT；(2) auth 不可用或目标 server 不存在（启动期）；(3) 启动时 socket 已被另一守护进程占用；(4) `ConnectionRefresher` 发现 runtime 已被后端回收（404，或同一 ID 已指向别的 endpoint），此时删除本地 server 记录并退出。kernel 失败、kernel WebSocket 断开、单个 shell 关闭都不会触发退出。
 
-**命令目标选择**：所有需要 runtime 目标的命令（exec、shell、port-forward、fs、runtime destroy/restart/resources、drive-mount）通过 `RuntimeManager.resolveTarget(endpoint?)` 统一选择目标。显式传入 `--endpoint` 时只查本地 `servers.json`；省略时取最新本地记录后向后端 `listAssignments()` 校验，如目标已不存在则清理 stale 本地记录并报错。
+**命令目标选择**：所有需要 runtime 目标的命令（exec、shell、port-forward、fs、runtime destroy/restart/resources、drive-mount）通过 `RuntimeManager.resolveTarget(endpoint?)` 统一选择目标。显式传入 `--endpoint` 时只查本地 `servers.json`；省略时取最新本地记录后向后端 `listRuntimes()` 校验，如目标已不存在则清理 stale 本地记录并报错。
 
 ### 3.7 KernelConnection 的动态 URL
 
@@ -397,22 +399,24 @@ auth-manager.ts: login()
 
 ```
 runtime-manager.ts: create()
-  → colabClient.assign(randomUUID, { variant, accelerator, shape, version })
-      内部两步：
-      1. GET /tun/m/assign?nbh=<hash>&variant=GPU[&runtime_version_label=2025.10] → 返回 xsrfToken（或已有 assignment）
-      2. POST /tun/m/assign（带 X-Goog-Colab-Token header）→ 返回 assignment
+  → colabClient.createRuntime({ variant, accelerator, shape, version })
+      1. POST /v1beta/runtimes?requestId=<uuid> → 返回长时操作 operations/<id>
+      2. GET /v1/operations/<id>:wait?timeout=30s，循环到 done（上限 200s，断线和 5xx 会重试）
+      3. operation.error 按 ErrorInfo.reason 映射为具体错误
   → 存储 server 信息到 ~/.config/colab-cli/servers.json
   → startDaemon(serverId)
       1. spawn 守护进程 (detached)
       2. 守护进程初始化 auth、colab client
-      3. 启动 KeepAlive + ConnectionRefresher
+      3. 启动 ConnectionRefresher
       4. 创建 KernelConnection，开始异步 kernel.connect()
       5. 监听 Unix Socket（无需等待 kernel 就绪）
       6. CLI 端轮询 socket 可连接 → 返回
       7. 守护进程继续等待 kernel.connect() 完成
 ```
 
-**nbh 参数**：notebook hash，由 `uuidToWebSafeBase64(uuid)` 生成，格式为 44 字符的 web-safe base64（替换 `-` 为 `_`，用 `.` 补齐）。
+**ID 与 endpoint**：公共 API 用 `runtimes/{id}` 寻址，但网页创建的 runtime 的 ID 是 notebook 哈希，VM 被回收后重连会以同一 ID 指向新的 VM。因此本地记录只存 `endpoint`，删除等操作每次先列出、按 endpoint 匹配，再取 ID。
+
+**High-RAM 专属加速器**（H100、L4 等）：公共 API 把它们唯一的规格标为 `SHAPE_STANDARD`，CLI 按 Colab UI 显示为 High-RAM（`isHighMemOnlyAccelerator`）。
 
 **Outcome 处理**：
 - `QUOTA_DENIED_REQUESTED_VARIANTS` / `QUOTA_EXCEEDED_USAGE_TIME` → `InsufficientQuotaError`
@@ -424,7 +428,7 @@ runtime-manager.ts: create()
 ```
 exec.ts: execCommand()
   → RuntimeManager.resolveTarget(endpoint?)
-      无 --endpoint 时：getLatestServer() + listAssignments() 校验
+      无 --endpoint 时：getLatestServer() + listRuntimes() 校验
   → DaemonClient.connect(serverId)
       1. 检查守护进程是否运行（PID 文件 + kill -0）
       2. 未运行则 startDaemon() 自动启动
@@ -888,7 +892,7 @@ colab shell attach 1       Daemon                    Colab Runtime
 
 **ping 保活**（`startPing()`）：
 - 每 15 秒发送 WebSocket ping；10 秒未收到 pong 则 terminate 并重连。kernel 与 terminal 共用该机制
-- 与 `KeepAlive`（runtime 级 5 分钟心跳，防止 VM 回收）互补——前者保护单个 TTY WebSocket，后者保护整个 runtime
+- 只保护 WebSocket 连接本身。CLI 没有 runtime 级保活：VM 是否回收由后端根据 kernel 活动决定
 - Interval 使用 `.unref()` 不阻止 Node.js 退出
 
 **状态管理**：
@@ -954,12 +958,12 @@ https://7860-<endpoint>.<domain>.colab.dev    (Google 边缘代理)
 
 每个转发端口使用独立的 `PortTokenRefresher`（`src/port-forward/token-refresher.ts`），参考 `ConnectionRefresher` 的定时刷新模式：
 
-- 首次 `start()` 时调用 `ColabClient.refreshConnection(endpoint, port)` 获取初始 token
+- 首次 `start()` 时调用 `ColabClient.getPortToken(endpoint, port)` 获取初始 token
 - 在 TTL 到期前 5 分钟自动刷新（`REFRESH_MARGIN_MS = 5 * 60 * 1000`）
 - 刷新失败时 30 秒后重试
 - 与 `ConnectionRefresher` 的区别：不调用 `updateServerToken()`（per-port token 不持久化，daemon 重启时重新获取）
 
-`ColabClient.refreshConnection()` 新增可选 `port` 参数（默认 `8080` 保持向后兼容），对现有 `ConnectionRefresher` 的调用零影响。
+`getPortToken()` 走 `colab.pa.googleapis.com` 的 `v1/runtime-proxy-token`：公共 API 只提供 Jupyter 端口的连接信息，没有端口参数。
 
 #### 4.11.3 HTTP/WS 反向代理
 
@@ -1016,14 +1020,14 @@ colab port-forward close --all                  # 关闭全部
 
 | colab-cli | colab-vscode 源文件 | 迁移说明 |
 |-----------|---------------------|---------|
-| `port-forward/token-refresher.ts` | `colab/connection-refresher.ts` | **参考**：参照 `ConnectionRefresher` 的定时刷新模式，去掉 `updateServerToken()` 持久化。构造函数接受 `port` 参数，调用 `refreshConnection(endpoint, port)` |
+| `port-forward/token-refresher.ts` | `colab/connection-refresher.ts` | **参考**：参照 `ConnectionRefresher` 的定时刷新模式，去掉 `updateServerToken()` 持久化。构造函数接受 `port` 参数，调用 `getPortToken(endpoint, port)` |
 | `port-forward/forwarder.ts` | 无对应 | **全新**：基于 `http-proxy` 的 L7 反向代理，注入 token header，支持 HTTP 和 WebSocket |
 | `port-forward/session.ts` | 无对应 | **全新**：组合 `PortTokenRefresher` + `http.Server`，管理单个转发的完整生命周期 |
 | `commands/port-forward.ts` | 无对应 | **全新**：`create`/`list`/`close` 三个子命令，spec 解析（`REMOTE` / `LOCAL:REMOTE` / `HOST:LOCAL:REMOTE`） |
 | `daemon/server.ts` 端口转发处理 | 无对应 | **全新**：`forwardState` 管理、`port_forward_create`/`list`/`close` 消息处理、进程退出时清理 |
 | `daemon/protocol.ts` 端口转发消息 | 无对应 | **全新**：3 个 `ClientMessage` + 4 个 `ServerMessage` 变体，`PortForwardListEntry` 类型 |
 | `daemon/client.ts` 端口转发方法 | 无对应 | **全新**：`portForwardCreate`/`portForwardList`/`portForwardClose` 方法 |
-| `colab/client.ts` `refreshConnection` | `colab/client.ts` | **改进**：新增可选 `port` 参数（默认 8080），向后兼容 |
+| `colab/client.ts` `getPortToken` | 无对应（上游已删除 `refreshConnection`） | **保留**：按端口获取代理令牌 |
 
 ---
 
@@ -1209,7 +1213,7 @@ Python 脚本内部:
 | 打开浏览器 | `vscode.env.openExternal` | `open` npm 包 |
 | 事件系统 | `vscode.EventEmitter` | 无（直接调用） |
 | 令牌刷新 | `SequentialTaskRunner` | 简单 `setTimeout` 链（守护进程内运行） |
-| Keep-alive | 复杂的活跃度检测 + 用户提示 | 简单 `setInterval` 5 min（守护进程内运行） |
+| Keep-alive | 无（上游 #718 已删除） | 无；守护进程每 5 min 检查 runtime 是否仍被分配 |
 | Client Agent | `vscode` | `cli` |
 | Zod 用法 | `z.enum(TypeScriptEnum)` | `z.nativeEnum()` / `z.enum(STRING_ARRAY)` |
 
@@ -1264,7 +1268,7 @@ colab-vscode 使用的 Zod 版本允许直接传 TS enum 对象给 `z.enum()`。
 - 守护进程启动/连接事件
 - WebSocket 连接/断开事件
 - 消息路由细节
-- Keep-alive / token refresh 时间
+- Token refresh 时间
 - Ephemeral auth 流程
 
 ### 查看守护进程日志
@@ -1437,8 +1441,7 @@ colab-cli 的协议层源自 colab-vscode 扩展。以下为关键对照：
 | `jupyter/client/generated/` | `jupyter/client/generated/` | 无改动（只加 .js 后缀） |
 | `jupyter/kernel-connection.ts` | 无对应（stdin 部分参考 `jupyter-kernel-client/wsclient.py`） | **全新**：核心组件，实现 Jupyter 线协议。stdin 透传（`InputRequestOutput`、`sendStdinReply`）参考 jupyter-kernel-client 的 `execute_interactive` + `input()` + `_stdin_hook_default` |
 | `runtime/runtime-manager.ts` | `jupyter/assignments.ts` | 大：简化，去掉事件系统，改为调度守护进程 |
-| `runtime/keep-alive.ts` | `colab/keep-alive.ts` | 大：简化为 setInterval |
-| `runtime/connection-refresher.ts` | `colab/connection-refresher.ts` | 大：简化为 setTimeout 链 |
+| `runtime/connection-refresher.ts` | `colab/connection-refresher.ts` | 大：简化为 setTimeout 链，兼做 runtime 释放检测 |
 | `output/terminal-renderer.ts` | 无对应 | **全新**：终端输出渲染（仅打印 savedPaths） |
 | `output/json-output.ts` | 无对应 | **全新**：`--json` 模式全局状态、SilentSpinner、jsonResult/jsonError、`notifyAuthUrl()` |
 | `daemon/*` | 无对应 | **全新**：守护进程架构，IPC 通信 |

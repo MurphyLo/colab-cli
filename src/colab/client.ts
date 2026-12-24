@@ -1,57 +1,55 @@
-import { UUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { log } from '../logging/index.js';
-import { uuidToWebSafeBase64 } from '../utils/uuid.js';
 import {
-  Assignment,
+  ApiErrorBodySchema,
+  AUTH_TYPE_TO_API,
   AuthType,
-  Variant,
-  GetAssignmentResponse,
-  AssignmentSchema,
-  GetAssignmentResponseSchema,
-  UserInfo,
-  UserInfoSchema,
   ConsumptionUserInfo,
   ConsumptionUserInfoSchema,
-  PostAssignmentResponse,
-  Outcome,
-  PostAssignmentResponseSchema,
-  ListedAssignmentsSchema,
-  ListedAssignment,
-  RuntimeProxyToken,
-  RuntimeProxyTokenSchema,
-  Shape,
+  CreateRuntimeOperation,
+  CreateRuntimeOperationSchema,
   CredentialsPropagationResult,
-  CredentialsPropagationResultSchema,
-  isHighMemOnlyAccelerator,
-  Resources,
-  ResourcesSchema,
   JupyterStatus,
   JupyterStatusSchema,
+  ListRuntimesResponseSchema,
+  OperationStatus,
+  Resources,
+  ResourcesSchema,
+  Runtime,
+  RuntimeProxyToken,
+  RuntimeProxyTokenSchema,
+  RuntimeSchema,
+  RuntimeSpec,
+  RuntimeSpecsSchema,
+  Shape,
+  SHAPE_TO_API,
+  Variant,
+  VARIANT_TO_API,
+  variantToMachineType,
 } from './api.js';
 import {
   ACCEPT_JSON_HEADER,
   AUTHORIZATION_HEADER,
   COLAB_CLIENT_AGENT_HEADER,
   COLAB_RUNTIME_PROXY_TOKEN_HEADER,
-  COLAB_TUNNEL_HEADER,
   COLAB_VS_CODE_APP_NAME,
   COLAB_VS_CODE_EXTENSION_VERSION,
-  COLAB_XSRF_TOKEN_HEADER,
+  CONTENT_TYPE_JSON_HEADER,
 } from './headers.js';
 
 const XSSI_PREFIX = ")]}'\n";
-const TUN_ENDPOINT = '/tun/m';
 
-interface AssignmentToken extends GetAssignmentResponse {
-  kind: 'to_assign';
-}
+/** `google.rpc.Code.FAILED_PRECONDITION` */
+const FAILED_PRECONDITION = 9;
 
-interface AssignedAssignment extends Assignment {
-  kind: 'assigned';
-}
+// The backend gives up on an assignment after 180s. It is awaited in shorter
+// requests, since an idle connection may not survive that long behind a proxy.
+const CREATE_TIMEOUT_MS = 200_000;
+const WAIT_REQUEST_SECONDS = 30;
+const WAIT_RETRY_DELAY_MS = 1_000;
 
-interface AssignParams {
+export interface CreateRuntimeParams {
   variant: Variant;
   accelerator?: string;
   shape?: Shape;
@@ -66,17 +64,10 @@ export class ColabClient {
   constructor(
     private readonly colabDomain: URL,
     private readonly colabGapiDomain: URL,
+    private readonly colabPublicApiDomain: URL,
     private getAccessToken: () => Promise<string>,
     private readonly onAuthError?: () => Promise<void>,
   ) {}
-
-  async getUserInfo(signal?: AbortSignal): Promise<UserInfo> {
-    return await this.issueRequest(
-      new URL('v1/user-info', this.colabGapiDomain),
-      { method: 'GET', signal },
-      UserInfoSchema,
-    );
-  }
 
   async getConsumptionUserInfo(signal?: AbortSignal): Promise<ConsumptionUserInfo> {
     const url = new URL('v1/user-info', this.colabGapiDomain);
@@ -84,81 +75,80 @@ export class ColabClient {
     return await this.issueRequest(url, { method: 'GET', signal }, ConsumptionUserInfoSchema);
   }
 
-  async assign(
-    notebookHash: UUID,
-    params: AssignParams,
-    signal?: AbortSignal,
-  ): Promise<{ assignment: Assignment; isNew: boolean }> {
-    const assignment = await this.getAssignment(notebookHash, params, signal);
-    switch (assignment.kind) {
-      case 'assigned': {
-        const { kind: _, ...rest } = assignment;
-        return { assignment: rest, isNew: false };
-      }
-      case 'to_assign': {
-        let res: PostAssignmentResponse;
-        try {
-          res = await this.postAssignment(
-            notebookHash,
-            assignment.xsrfToken,
-            params,
-            signal,
-          );
-        } catch (error) {
-          if (error instanceof ColabRequestError && error.status === 412) {
-            // The 412 body is a generic Google error page with no detail.
-            const kind = params.accelerator ?? params.variant;
-            throw new TooManyAssignmentsError(
-              `Concurrent runtime limit reached for ${kind}. ` +
-                `Destroy an existing ${kind} runtime first (colab runtime destroy -e <endpoint>).`,
-            );
-          }
-          if (error instanceof ColabRequestError && error.status === 503) {
-            throw new AcceleratorUnavailableError(
-              params.accelerator ?? 'default',
-            );
-          }
-          throw error;
-        }
-
-        if (
-          res.outcome === Outcome.QUOTA_DENIED_REQUESTED_VARIANTS ||
-          res.outcome === Outcome.QUOTA_EXCEEDED_USAGE_TIME
-        ) {
-          throw new InsufficientQuotaError(
-            'You have insufficient quota to assign this server.',
-          );
-        }
-        if (res.outcome === Outcome.DENYLISTED) {
-          throw new DenylistedError(
-            'This account has been blocked from accessing Colab servers.',
-          );
-        }
-        return {
-          assignment: AssignmentSchema.parse(res),
-          isNew: true,
-        };
-      }
-    }
-  }
-
-  async unassign(endpoint: string, signal?: AbortSignal): Promise<void> {
-    const url = new URL(`${TUN_ENDPOINT}/unassign/${endpoint}`, this.colabDomain);
-    const { token } = await this.issueRequest(
-      url,
+  /** Lists the runtime specs of the service, with the account's eligibility. */
+  async listRuntimeSpecs(signal?: AbortSignal): Promise<RuntimeSpec[]> {
+    const response = await this.issueRequest(
+      new URL('v1beta/runtimespecs', this.colabPublicApiDomain),
       { method: 'GET', signal },
-      z.object({ token: z.string() }),
+      RuntimeSpecsSchema,
     );
-    await this.issueRequest(url, {
-      method: 'POST',
-      headers: { [COLAB_XSRF_TOKEN_HEADER.key]: token },
-      signal,
-    });
+    return response.runtimeSpecs;
   }
 
-  async refreshConnection(
+  async listRuntimes(signal?: AbortSignal): Promise<Runtime[]> {
+    const response = await this.issueRequest(
+      new URL('v1beta/runtimes', this.colabPublicApiDomain),
+      { method: 'GET', signal },
+      ListRuntimesResponseSchema,
+    );
+    return response.runtimes;
+  }
+
+  async getRuntime(id: string, signal?: AbortSignal): Promise<Runtime> {
+    return await this.issueRequest(
+      this.runtimeUrl(id),
+      { method: 'GET', signal },
+      RuntimeSchema,
+    );
+  }
+
+  /** Creates a runtime and waits until it is ready to connect to. */
+  async createRuntime(params: CreateRuntimeParams, signal?: AbortSignal): Promise<Runtime> {
+    const url = new URL('v1beta/runtimes', this.colabPublicApiDomain);
+    url.searchParams.set('requestId', randomUUID());
+    let operation = await this.issueRequest(
+      url,
+      {
+        method: 'POST',
+        headers: { [CONTENT_TYPE_JSON_HEADER.key]: CONTENT_TYPE_JSON_HEADER.value },
+        body: JSON.stringify({
+          runtimeSpec: {
+            variant: VARIANT_TO_API[params.variant],
+            accelerator: params.accelerator ?? 'NONE',
+            shape: SHAPE_TO_API[params.shape ?? Shape.STANDARD],
+          },
+          version: params.version,
+        }),
+        signal,
+      },
+      CreateRuntimeOperationSchema,
+    );
+    if (!operation.done) {
+      operation = await this.waitForRuntime(operation, signal);
+    }
+    if (operation.error) {
+      throw toCreateRuntimeError(operation.error, params);
+    }
+    if (!operation.response) {
+      throw new Error('Colab reported the runtime as created but did not return it.');
+    }
+    return operation.response;
+  }
+
+  /** Deletes a runtime; one that is already gone counts as deleted. */
+  async deleteRuntime(id: string, signal?: AbortSignal): Promise<void> {
+    const url = this.runtimeUrl(id);
+    url.searchParams.set('allowMissing', 'true');
+    await this.issueRequest(url, { method: 'DELETE', signal });
+  }
+
+  /**
+   * Gets a proxy token for a port other than Jupyter's. The public API only
+   * hands out the Jupyter connection.
+   */
+  async getPortToken(
     endpoint: string,
-    port: number = 8080,
+    port: number,
     signal?: AbortSignal,
   ): Promise<RuntimeProxyToken> {
     const url = new URL('v1/runtime-proxy-token', this.colabGapiDomain);
@@ -167,42 +157,32 @@ export class ColabClient {
     return await this.issueRequest(url, { method: 'GET', signal }, RuntimeProxyTokenSchema);
   }
 
-  async listAssignments(signal?: AbortSignal): Promise<ListedAssignment[]> {
-    const response = await this.issueRequest(
-      new URL('v1/assignments', this.colabGapiDomain),
-      { method: 'GET', signal },
-      ListedAssignmentsSchema,
-    );
-    return response.assignments;
-  }
-
   async propagateCredentials(
     endpoint: string,
     params: { authType: AuthType; dryRun: boolean },
     signal?: AbortSignal,
   ): Promise<CredentialsPropagationResult> {
-    const url = new URL(`${TUN_ENDPOINT}/credentials-propagation/${endpoint}`, this.colabDomain);
-    url.searchParams.set('authtype', params.authType);
-    url.searchParams.set('version', '2');
-    url.searchParams.set('dryrun', String(params.dryRun));
-    url.searchParams.set('propagate', 'true');
-    url.searchParams.set('record', 'false');
-
-    const { token } = await this.issueRequest(
-      url,
-      { method: 'GET', signal },
-      z.object({ token: z.string() }),
-    );
-
-    return await this.issueRequest(
-      url,
-      {
-        method: 'POST',
-        headers: { [COLAB_XSRF_TOKEN_HEADER.key]: token },
-        signal,
-      },
-      CredentialsPropagationResultSchema,
-    );
+    try {
+      await this.issueRequest(
+        new URL('v1/credential-propagation:enable', this.colabGapiDomain),
+        {
+          method: 'POST',
+          headers: { [CONTENT_TYPE_JSON_HEADER.key]: CONTENT_TYPE_JSON_HEADER.value },
+          body: JSON.stringify({
+            endpoint,
+            accessTokenType: AUTH_TYPE_TO_API[params.authType],
+            dryRun: params.dryRun,
+            version: '2',
+          }),
+          signal,
+        },
+      );
+      return { success: true };
+    } catch (error) {
+      const unauthorizedRedirectUri = extractConsentUrl(error);
+      if (!unauthorizedRedirectUri) throw error;
+      return { success: false, unauthorizedRedirectUri };
+    }
   }
 
   /**
@@ -277,77 +257,44 @@ export class ColabClient {
     return [];
   }
 
-  async sendKeepAlive(endpoint: string, signal?: AbortSignal): Promise<void> {
-    await this.issueRequest(
-      new URL(`${TUN_ENDPOINT}/${endpoint}/keep-alive/`, this.colabDomain),
-      {
-        method: 'GET',
-        headers: { [COLAB_TUNNEL_HEADER.key]: COLAB_TUNNEL_HEADER.value },
-        signal,
-      },
-    );
+  private runtimeUrl(id: string): URL {
+    return new URL(`v1beta/runtimes/${encodeURIComponent(id)}`, this.colabPublicApiDomain);
   }
 
-  private async getAssignment(
-    notebookHash: UUID,
-    params: AssignParams,
+  private async waitForRuntime(
+    operation: CreateRuntimeOperation,
     signal?: AbortSignal,
-  ): Promise<AssignmentToken | AssignedAssignment> {
-    const url = this.buildAssignUrl(notebookHash, params);
-    const response = await this.issueRequest(
-      url,
-      { method: 'GET', signal },
-      z.union([GetAssignmentResponseSchema, AssignmentSchema]),
+  ): Promise<CreateRuntimeOperation> {
+    if (!operation.name) {
+      throw new Error('Colab did not return an operation to track the runtime creation.');
+    }
+    const url = new URL(`v1/${operation.name}:wait`, this.colabPublicApiDomain);
+    url.searchParams.set('timeout', `${WAIT_REQUEST_SECONDS}s`);
+    const deadline = Date.now() + CREATE_TIMEOUT_MS;
+    let lastError: unknown;
+    while (Date.now() < deadline) {
+      try {
+        const latest = await this.issueRequest(
+          url,
+          { method: 'GET', signal },
+          CreateRuntimeOperationSchema,
+        );
+        if (latest.done) return latest;
+        lastError = undefined;
+      } catch (error) {
+        // The runtime is being created regardless, so a dropped connection or
+        // a server error only costs another request.
+        if (signal?.aborted || !isTransientError(error)) throw error;
+        log.debug('Waiting for the runtime failed, retrying:', error);
+        lastError = error;
+      }
+      // The server may answer before the timeout without being done.
+      await new Promise((resolve) => setTimeout(resolve, WAIT_RETRY_DELAY_MS));
+    }
+    throw new Error(
+      `Runtime was not ready after ${CREATE_TIMEOUT_MS / 1000}s. It may still be starting: check \`colab runtime list\` before creating another.`,
+      { cause: lastError },
     );
-    if ('xsrfToken' in response) {
-      return { ...response, kind: 'to_assign' };
-    } else {
-      return { ...response, kind: 'assigned' };
-    }
-  }
-
-  private async postAssignment(
-    notebookHash: UUID,
-    xsrfToken: string,
-    params: AssignParams,
-    signal?: AbortSignal,
-  ): Promise<PostAssignmentResponse> {
-    const url = this.buildAssignUrl(notebookHash, params);
-    return await this.issueRequest(
-      url,
-      {
-        method: 'POST',
-        headers: { [COLAB_XSRF_TOKEN_HEADER.key]: xsrfToken },
-        signal,
-      },
-      PostAssignmentResponseSchema,
-    );
-  }
-
-  private buildAssignUrl(
-    notebookHash: UUID,
-    { variant, accelerator, shape, version }: AssignParams,
-  ): URL {
-    const url = new URL(`${TUN_ENDPOINT}/assign`, this.colabDomain);
-    url.searchParams.set('nbh', uuidToWebSafeBase64(notebookHash));
-    if (variant !== Variant.DEFAULT) {
-      url.searchParams.set('variant', variant);
-    }
-    if (accelerator) {
-      url.searchParams.set('accelerator', accelerator);
-    }
-    const shapeURLParam = mapShapeToURLParam(
-      isHighMemOnlyAccelerator(accelerator)
-        ? Shape.STANDARD
-        : (shape ?? Shape.STANDARD),
-    );
-    if (shapeURLParam) {
-      url.searchParams.set('shape', shapeURLParam);
-    }
-    if (version) {
-      url.searchParams.set('runtime_version_label', version);
-    }
-    return url;
   }
 
   private async issueRequest<T extends z.ZodType>(
@@ -413,6 +360,7 @@ export class ColabClient {
         `Failed to issue request ${init.method} ${endpoint.toString()}: ${response.statusText}` +
           (errorBody ? `\nResponse body: ${errorBody}` : ''),
         response.status,
+        errorBody,
       );
     }
 
@@ -429,19 +377,19 @@ export class TooManyAssignmentsError extends Error {}
 
 /** Error thrown when the requested machine accelerator is unavailable. */
 export class AcceleratorUnavailableError extends Error {
-  constructor(readonly requested: string) {
-    super(`Requested accelerator "${requested}" is unavailable`);
+  constructor(readonly requested: string, detail?: string) {
+    super(`Requested accelerator "${requested}" is unavailable${detail ? `: ${detail}` : ''}`);
   }
 }
 
 export class DenylistedError extends Error {}
 export class InsufficientQuotaError extends Error {}
-export class NotFoundError extends Error {}
 
 export class ColabRequestError extends Error {
   constructor(
     message: string,
     public readonly status: number,
+    public readonly responseBody?: string,
   ) {
     super(message);
   }
@@ -454,11 +402,46 @@ function stripXssiPrefix(v: string): string {
   return v.slice(XSSI_PREFIX.length);
 }
 
-function mapShapeToURLParam(shape: Shape): string | undefined {
-  switch (shape) {
-    case Shape.HIGHMEM:
-      return 'hm';
-    default:
-      return undefined;
+function toCreateRuntimeError(status: OperationStatus, params: CreateRuntimeParams): Error {
+  const kind = params.accelerator ?? variantToMachineType(params.variant);
+  const reason = status.details?.find((d) => d.reason)?.reason;
+  switch (reason) {
+    case 'TOO_MANY_ACTIVE_RUNTIMES':
+      return new TooManyAssignmentsError(
+        `Concurrent runtime limit reached for ${kind}. ` +
+          `Destroy an existing ${kind} runtime first (colab runtime destroy -e <endpoint>).`,
+      );
+    case 'DENYLISTED':
+      return new DenylistedError('This account has been blocked from accessing Colab servers.');
+    case 'QUOTA_EXCEEDED_USAGE_TIME':
+      return new InsufficientQuotaError('You have insufficient quota to assign this server.');
   }
+  if (status.code === FAILED_PRECONDITION && params.accelerator) {
+    return new AcceleratorUnavailableError(params.accelerator, status.message);
+  }
+  return new Error(
+    `Failed to create runtime: ${status.message || 'unknown error'} (code ${status.code ?? 'unknown'}${reason ? `, ${reason}` : ''})`,
+  );
+}
+
+/** The consent page URL, if the request failed for lack of user consent. */
+function extractConsentUrl(error: unknown): string | undefined {
+  if (!(error instanceof ColabRequestError) || error.status !== 400 || !error.responseBody) {
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(stripXssiPrefix(error.responseBody));
+  } catch {
+    return undefined;
+  }
+  // Other details may ride along, in any order.
+  return ApiErrorBodySchema.safeParse(body).data?.error.details?.find(
+    (d) => d.reason === 'OAUTH_CONSENT_REQUIRED',
+  )?.metadata?.unauthorized_redirect_uri;
+}
+
+function isTransientError(error: unknown): boolean {
+  // fetch rejects with a TypeError when the connection fails.
+  return error instanceof TypeError || (error instanceof ColabRequestError && error.status >= 500);
 }

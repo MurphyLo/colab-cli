@@ -1,4 +1,4 @@
-import { COLAB_API_DOMAIN, COLAB_GAPI_DOMAIN } from '../config.js';
+import { COLAB_API_DOMAIN, COLAB_GAPI_DOMAIN, COLAB_PUBLIC_API_DOMAIN } from '../config.js';
 import { ColabClient } from '../colab/client.js';
 import { ResourcesSchema, type Resources } from '../colab/api.js';
 import { KernelConnection } from '../jupyter/kernel-connection.js';
@@ -230,7 +230,7 @@ export async function collectText(
  * credential requests, which Kaggle mode answers with an error instead.
  */
 function unusableColabClient(): ColabClient {
-  return new ColabClient(new URL(COLAB_API_DOMAIN), new URL(COLAB_GAPI_DOMAIN), async () => {
+  return new ColabClient(new URL(COLAB_API_DOMAIN), new URL(COLAB_GAPI_DOMAIN), new URL(COLAB_PUBLIC_API_DOMAIN), async () => {
     throw new Error('Colab APIs are not available in Kaggle mode');
   });
 }

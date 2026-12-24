@@ -57,7 +57,7 @@ export class PortTokenRefresher {
   }
 
   private async fetchToken(): Promise<void> {
-    const result = await this.colabClient.refreshConnection(this.endpoint, this.port);
+    const result = await this.colabClient.getPortToken(this.endpoint, this.port);
     this.currentToken = result.token;
     this.currentProxyUrl = result.url;
     this.tokenExpiry = new Date(Date.now() + result.tokenExpiresInSeconds * 1000);

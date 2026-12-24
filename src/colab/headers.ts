@@ -31,19 +31,10 @@ export const COLAB_VS_CODE_EXTENSION_VERSION: StaticHeader = {
   value: '0.4.1',
 };
 
-export const COLAB_TUNNEL_HEADER: StaticHeader = {
-  key: 'X-Colab-Tunnel',
-  value: 'Google',
-};
-
 export const AUTHORIZATION_HEADER: Header = {
   key: 'Authorization',
 };
 
 export const COLAB_RUNTIME_PROXY_TOKEN_HEADER: Header = {
   key: 'X-Colab-Runtime-Proxy-Token',
-};
-
-export const COLAB_XSRF_TOKEN_HEADER: Header = {
-  key: 'X-Goog-Colab-Token',
 };

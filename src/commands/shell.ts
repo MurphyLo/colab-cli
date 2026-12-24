@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { DaemonClient } from '../daemon/client.js';
+import { DaemonClient, ShellRequestError } from '../daemon/client.js';
 import { isDaemonRunning } from '../daemon/lifecycle.js';
 import { RuntimeManager } from '../runtime/runtime-manager.js';
 import { listStoredServers } from '../runtime/storage.js';
@@ -62,26 +62,58 @@ async function allocateShellId(): Promise<number> {
   throw new Error('Failed to allocate shell ID: lock timeout');
 }
 
-async function findShellDaemon(shellId: number): Promise<DaemonClient> {
+const noticeToStderr = (message: string) => console.error(message);
+
+/**
+ * Connects to the daemons of the runtimes that may have shells, starting them
+ * if need be: shells outlive the daemon. Failures are left to the caller.
+ */
+async function withShellDaemons<T>(
+  use: (client: DaemonClient, endpoint: string) => Promise<T>,
+): Promise<PromiseSettledResult<T>[]> {
   const servers = listStoredServers();
-  for (const server of servers) {
-    if (!(await isDaemonRunning(server.id))) continue;
-    try {
-      const client = new DaemonClient();
-      await client.connect(server.id);
-      try {
-        const shells = await client.shellList();
-        if (shells.some(s => s.shellId === shellId)) {
-          return client;
+  const candidates = await Promise.all(
+    // Daemons from before shells were recorded know theirs without a record.
+    servers.map(async (server) => server.hasShells || (await isDaemonRunning(server.id))),
+  );
+  return Promise.allSettled(
+    servers
+      .filter((_, index) => candidates[index])
+      .map(async (server) => {
+        const client = new DaemonClient();
+        try {
+          await client.connect(server.id);
+          return await use(client, server.endpoint);
+        } catch (err) {
+          client.close();
+          const message = err instanceof Error ? err.message : String(err);
+          throw new Error(`${server.endpoint}: ${message}`);
         }
-      } catch {
-        // shellList failed, skip
-      }
-      client.close();
-    } catch {
-      // connect failed, nothing to close
-    }
+      }),
+  );
+}
+
+function reportFailures(results: PromiseSettledResult<unknown>[]): void {
+  for (const result of results) {
+    if (result.status === 'rejected') console.error((result.reason as Error).message);
   }
+}
+
+async function findShellDaemon(shellId: number): Promise<DaemonClient> {
+  if (!Number.isSafeInteger(shellId) || shellId < 1) throw new Error('Shell ID must be a number');
+  const results = await withShellDaemons(async (client) => {
+    const found = (await client.shellList(shellId, noticeToStderr)).some((s) => s.shellId === shellId);
+    if (!found) client.close();
+    return found ? client : undefined;
+  });
+  let owner: DaemonClient | undefined;
+  for (const result of results) {
+    if (result.status !== 'fulfilled' || !result.value) continue;
+    if (owner) result.value.close();
+    else owner = result.value;
+  }
+  if (owner) return owner;
+  reportFailures(results);
   throw new Error(`Shell ${shellId} not found`);
 }
 
@@ -92,26 +124,19 @@ export async function shellCommand(
     background?: boolean;
   },
 ): Promise<void> {
+  if (!options.background) requireTerminal();
   const server = await runtimeManager.resolveTarget(options.endpoint);
-  const shellId = await allocateShellId();
 
   const spinner = createSpinner('Connecting to shell...').start();
   const client = new DaemonClient();
+  let shellId: number;
   try {
     await client.connect(server.id);
-  } catch (err) {
-    spinner.fail('Failed to connect to daemon');
-    throw err;
-  }
-
-  const cols = process.stdout.columns || 80;
-  const rows = process.stdout.rows || 24;
-
-  try {
-    await client.shellOpen(cols, rows, shellId);
+    shellId = await openShell(client, (message) => { spinner.text = message; });
     spinner.stop();
   } catch (err) {
     spinner.fail('Failed to open shell');
+    client.close();
     throw err;
   }
 
@@ -122,16 +147,19 @@ export async function shellCommand(
     return;
   }
 
-  // Foreground mode: attach and enter interactive session
-  try {
-    const buffered = await client.shellAttach(shellId, cols, rows);
-    if (buffered) {
-      process.stdout.write(buffered);
+  await runShellSession(client, shellId);
+}
+
+async function openShell(client: DaemonClient, onNotice: (message: string) => void): Promise<number> {
+  while (true) {
+    const shellId = await allocateShellId();
+    try {
+      await client.shellOpen(process.stdout.columns || 80, process.stdout.rows || 24, shellId, onNotice);
+      return shellId;
+    } catch (err) {
+      // Taken by a colab-cli elsewhere, which counts its own IDs.
+      if (!(err instanceof ShellRequestError && err.code === 'id_in_use')) throw err;
     }
-    await runShellSession(client, shellId);
-  } catch (err) {
-    client.close();
-    throw err;
   }
 }
 
@@ -142,67 +170,30 @@ export async function shellAttachCommand(
     tail?: number;
   },
 ): Promise<void> {
-  const client = await findShellDaemon(shellId);
-
-  const noWait = options.noWait || options.tail !== undefined;
-
-  if (noWait) {
-    try {
-      const result = await client.shellAttachSnapshot(shellId, options.tail);
-      if (result.buffered) {
-        process.stdout.write(result.buffered);
-      }
-      console.error(`[status: ${result.status}]`);
-    } finally {
-      client.close();
-    }
+  if (!options.noWait && options.tail === undefined) {
+    requireTerminal();
+    await runShellSession(await findShellDaemon(shellId), shellId);
     return;
   }
 
-  // Streaming attach
+  const client = await findShellDaemon(shellId);
   try {
-    const buffered = await client.shellAttach(
-      shellId,
-      process.stdout.columns || 80,
-      process.stdout.rows || 24,
-    );
-    if (buffered) {
-      process.stdout.write(buffered);
-    }
-    await runShellSession(client, shellId);
-  } catch (err) {
+    const { buffered, status, exitCode } = await client.shellSnapshot(shellId, options.tail, noticeToStderr);
+    if (buffered) process.stdout.write(`${buffered}\n`);
+    console.error(`[status: ${status}${exitCode !== undefined ? `, exit code: ${exitCode}` : ''}]`);
+  } finally {
     client.close();
-    throw err;
   }
 }
 
 export async function shellListCommand(): Promise<void> {
-  const servers = listStoredServers();
-  const allShells: Array<{
-    shellId: number;
-    endpoint: string;
-    status: string;
-    startedAt: string;
-    attached: boolean;
-  }> = [];
-
-  for (const server of servers) {
-    if (!(await isDaemonRunning(server.id))) continue;
-    try {
-      const client = new DaemonClient();
-      await client.connect(server.id);
-      try {
-        const shells = await client.shellList();
-        for (const s of shells) {
-          allShells.push({ ...s, endpoint: server.endpoint });
-        }
-      } finally {
-        client.close();
-      }
-    } catch {
-      // Daemon unreachable, skip
-    }
-  }
+  const results = await withShellDaemons(async (client, endpoint) => {
+    const shells = await client.shellList(undefined, noticeToStderr);
+    client.close();
+    return shells.map((shell) => ({ ...shell, endpoint }));
+  });
+  reportFailures(results);
+  const allShells = results.flatMap((result) => (result.status === 'fulfilled' ? result.value : []));
 
   if (allShells.length === 0) {
     console.log('No shell sessions.');
@@ -264,25 +255,22 @@ export async function shellSendCommand(
   const client = await findShellDaemon(shellId);
 
   try {
-    await client.shellSend(shellId, data);
+    await client.shellSend(shellId, data, noticeToStderr);
   } finally {
     client.close();
   }
 }
 
-/**
- * Shared interactive session loop — enters raw mode and proxies I/O between
- * the local terminal and the daemon's shell WebSocket.
- */
+function requireTerminal(): void {
+  if (process.stdin.isTTY) return;
+  console.error('Shell requires a TTY. Use -b for background mode in non-TTY environments.');
+  process.exit(1);
+}
+
+/** Attaches the local terminal, in raw mode, to a shell. */
 async function runShellSession(client: DaemonClient, shellId: number): Promise<void> {
   const stdin = process.stdin;
   const stdout = process.stdout;
-
-  if (!stdin.isTTY) {
-    console.error('Shell requires a TTY. Use -b for background mode in non-TTY environments.');
-    client.close();
-    process.exit(1);
-  }
 
   const wasRaw = stdin.isRaw;
   stdin.setRawMode(true);
@@ -292,6 +280,7 @@ async function runShellSession(client: DaemonClient, shellId: number): Promise<v
   const DETACH_CHAR = '\x1c'; // Ctrl+\
 
   let cleanedUp = false;
+  let detached = false;
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
@@ -303,6 +292,7 @@ async function runShellSession(client: DaemonClient, shellId: number): Promise<v
 
   const onData = (data: string) => {
     if (data === DETACH_CHAR) {
+      detached = true;
       cleanup();
       console.error(`\r\n[detached from shell ${shellId} — use 'colab shell attach ${shellId}' to resume]`);
       client.shellDetach(shellId);
@@ -320,17 +310,20 @@ async function runShellSession(client: DaemonClient, shellId: number): Promise<v
   process.on('SIGWINCH', onResize);
 
   try {
-    for await (const msg of client.shellStream()) {
+    for await (const msg of client.shellAttach(shellId, stdout.columns || 80, stdout.rows || 24)) {
       if (msg.type === 'shell_output') {
         stdout.write(msg.data);
-      } else if (msg.type === 'shell_closed') {
+      } else if (msg.type === 'shell_notice') {
+        console.error(`\r\n[${msg.message}]`);
+      } else {
         console.error(`\r\n[shell ${shellId} closed: ${msg.reason}]`);
-        break;
       }
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`\r\n[shell connection lost: ${message}]`);
+    if (!detached) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`\r\n[shell connection lost: ${message}]`);
+    }
   } finally {
     cleanup();
     client.close();

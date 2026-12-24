@@ -57,8 +57,8 @@ colab-cli/
 │   │   └── kernel-connection.ts     # WebSocket 内核连接 + Jupyter 线协议
 │   │
 │   ├── terminal/                    # 交互式终端（shell）
-│   │   ├── terminal-connection.ts   # WebSocket 连接 /colab/tty（自动重连 + ping 保活）
-│   │   └── terminal-buffer.ts       # 有界环形缓冲区（attach 回放用）
+│   │   ├── ssh-connection.ts        # 到 runtime 的唯一一条 SSH 连接（/colab/ssh，自动重连）
+│   │   └── shell-manager.ts         # shell 会话管理（远端 tmux）
 │   │
 │   ├── runtime/
 │   │   ├── runtime-manager.ts       # 生命周期管理（create/destroy/list + 守护进程调度）
@@ -224,7 +224,6 @@ CLI 与守护进程之间使用 **NDJSON**（Newline-Delimited JSON）通信。
 {"type": "stdin_reply", "value": "user input text"}
 {"type": "interrupt"}
 {"type": "restart"}
-{"type": "ping"}
 {"type": "shutdown"}
 {"type": "exec_attach", "execId": 1}
 {"type": "exec_attach", "execId": 1, "noWait": true, "tail": 20}
@@ -233,13 +232,14 @@ CLI 与守护进程之间使用 **NDJSON**（Newline-Delimited JSON）通信。
 {"type": "exec_send", "execId": 1, "interrupt": true}
 {"type": "exec_clear"}
 {"type": "exec_clear", "execId": 1}
-{"type": "shell_open", "cols": 120, "rows": 40}
+{"type": "shell_open", "shellId": 1, "cols": 120, "rows": 40}
 {"type": "shell_attach", "shellId": 1, "cols": 120, "rows": 40}
-{"type": "shell_attach", "shellId": 1, "noWait": true, "tail": 4096}
+{"type": "shell_attach", "shellId": 1, "noWait": true, "tail": 40}
 {"type": "shell_input", "shellId": 1, "data": "ls -la\n"}
 {"type": "shell_resize", "shellId": 1, "cols": 140, "rows": 50}
 {"type": "shell_detach", "shellId": 1}
 {"type": "shell_list"}
+{"type": "shell_list", "shellId": 1}
 {"type": "shell_send", "shellId": 1, "data": "\u0003"}
 {"type": "port_forward_create", "localHost": "127.0.0.1", "localPort": 7860, "remotePort": 7860, "tls": true}
 {"type": "port_forward_list"}
@@ -262,15 +262,14 @@ CLI 与守护进程之间使用 **NDJSON**（Newline-Delimited JSON）通信。
 {"type": "exec_clear_result", "count": 3}
 {"type": "restarted"}
 {"type": "restart_error", "message": "..."}
-{"type": "pong"}
 {"type": "shell_opened", "shellId": 1}
 {"type": "shell_output", "shellId": 1, "data": "total 24\r\n"}
-{"type": "shell_closed", "shellId": 1, "reason": "connection closed"}
-{"type": "shell_attached", "shellId": 1, "buffered": "..."}
-{"type": "shell_attach_batch", "shellId": 1, "buffered": "...", "status": "running"}
+{"type": "shell_closed", "shellId": 1, "reason": "exited with code 0"}
+{"type": "shell_notice", "message": "..."}
+{"type": "shell_attach_batch", "shellId": 1, "buffered": "...", "status": "closed", "exitCode": 0}
 {"type": "shell_list_result", "shells": [...]}
 {"type": "shell_send_ack", "shellId": 1}
-{"type": "shell_error", "message": "..."}
+{"type": "shell_error", "message": "...", "code": "id_in_use"}
 {"type": "port_forward_created", "id": 1, "localHost": "127.0.0.1", "localPort": 7860, "remotePort": 7860, "proxyUrl": "https://7860-...colab.dev", "tls": true}
 {"type": "port_forward_list_result", "sessions": [{"id": 1, "localHost": "127.0.0.1", "localPort": 7860, "remotePort": 7860, "startedAt": "...", "proxyUrl": "...", "tls": true}]}
 {"type": "port_forward_closed", "ids": [1]}
@@ -342,7 +341,7 @@ ELAPSED 列显示执行时长：运行中取 `now - startedAt`，已完成取 `f
 | `runtime restart` | 通过 IPC 发送 `restart` 命令，守护进程内部重启 kernel。重启期间 `KernelConnection.isRestarting` 为 `true` |
 | `runtime destroy` | `RuntimeManager.destroy()` 调用 `stopDaemon(serverId)`（协议优先：发 `shutdown` 让守护进程自清理；socket 不可达或 5s 内未退出时回退 SIGTERM）。在此之前先按 endpoint 列出并 `DeleteRuntime` |
 | Kernel WebSocket 断开 | 保留 kernel/session 与执行 handler，持续重连（退避上限 30s）。执行标记为 reconnecting / unknown，仅收到原执行的 execute_reply + idle 才完成；不通过探测结果推断执行结局，不重发代码。详见 [网络恢复](NETWORK-RECOVERY.md) |
-| Terminal WebSocket 断开 | 持续重连，shell list 显示 reconnecting；先发送原 tmux 会话的重附着命令，再接受输入。断线输入明确失败 |
+| Shell 的 SSH 连接断开 | 持续重连，`shell list` 显示 reconnecting；shell 在 runtime 上继续运行，恢复后自动重新 attach。断线期间的输入不发送。见 §4.10 |
 | kernel 崩溃（segfault、`os._exit`） | Colab 自动重启 kernel → 新 kernel 发送 `status: starting` → `KernelConnection.handleMessage()` 检测到后 abort 活跃的 `executeAndStream` generator → `runExecution()` catch 调用 `store.fail()` → `crashed` 状态。参见 §4.7 |
 | 系统重启 | `.pid` / `.sock` 文件残留。`isDaemonRunning()` 以 socket 可达性为判据返回 false → `startDaemon()` spawn 新守护进程 → `claimSocket()` 发现 socket 文件为 stale 后 unlink 并 listen |
 
@@ -751,160 +750,91 @@ fs.ts: fsDownloadCommand()
 
 ### 4.10 交互式终端（Shell）
 
-在 runtime 上开启交互式终端。daemon 持有到 `/colab/tty` 的 WebSocket 长连接，CLI 客户端可 attach/detach，类似 tmux。
+在 runtime 上开启交互式终端。每个 shell 是 runtime 上的一个 tmux 会话，daemon 通过一条 SSH 连接操作它们，CLI 客户端可随时 attach/detach。
 
-**与 exec 的核心区别**：exec 走 Jupyter kernel 协议（结构化消息、单线程执行队列），shell 走原始 TTY 字节流（无状态 WebSocket、多会话并发上限 10 个）。两者共享 daemon IPC 架构，但消息类型和会话管理完全独立。
+**与 exec 的核心区别**：exec 走 Jupyter kernel 协议（结构化消息、单线程执行队列），shell 走 SSH（原始字节流，多个 shell 并行，互不影响）。两者共享 daemon IPC 架构，但消息类型和会话管理完全独立。
 
-#### 4.10.1 WebSocket 协议（`/colab/tty`）
+**状态以远端 tmux 为准**：有哪些 shell、是否已退出、退出码、历史输出都从 tmux 读取，daemon 只做缓存。因此 daemon 重启、连接断开、电脑休眠都不影响 shell，新 daemon 能找回之前的 shell。
 
-终端 WebSocket 端点由 Colab 代理提供，协议极简：
-
-```
-连接: wss://<proxyUrl>/colab/tty
-认证: X-Colab-Runtime-Proxy-Token header
-
-发送（JSON）:
-  {"data": "ls -la\n"}              # 输入数据
-  {"cols": 120, "rows": 40}         # 终端尺寸变更
-
-接收（JSON）:
-  {"data": "total 24\ndrwxr..."}    # 输出数据
-```
-
-端点是无状态的——断开 WebSocket 即丢失 tmux client 与 session `0` 的绑定关系。但由于 daemon 为每个 shell 创建了独立的 tmux session（`cli-<shellId>`），该 session 在 WebSocket 断开后仍存活于 runtime 上。`TerminalConnection` 的自动重连机制利用这一特性：重新建立 WebSocket → 重新 `tmux switch-client -t cli-<shellId>` → 无缝恢复 shell 会话（环境变量、后台进程等全部保留）。见 §4.10.5。
-
-**重要：`/colab/tty` 不是"裸 TTY"，而是接在 Colab runtime 上一个预启动的 tmux server 的 session `0` 上。**每次新的 WebSocket 建立时，Colab 边缘代理以 `attach -d` 语义把新 client 接到 session `0`——`-d` 意味着踢掉 session `0` 上原有的 client。因此 daemon 侧即使为每个 shell 开独立的 WebSocket，只要它们都落在 session `0`，后开的 shell 会把先前的 client 从 session `0` 顶出，表现为"先前 shell 突然 closed"。**并发能否工作完全取决于能否让每条 WebSocket 的 tmux client 迁移到不同的 session**，见 §4.10.2 的 bootstrap 逻辑。
-
-#### 4.10.2 Daemon 终端会话管理
+#### 4.10.1 SSH 连接（`/colab/ssh`）
 
 ```
-ActiveShell {
-  shellId: number               # 自增 ID（独立于 exec 编号）
-  tmuxSession: string            # 专属 tmux session 名（`cli-<shellId>`）
-  connection: TerminalConnection # WebSocket → /colab/tty
-  buffer: TerminalBuffer         # 环形缓冲区（100KB），attach 时回放
-  attachedSocket?: net.Socket    # 当前绑定的 CLI 客户端（可为空）
-  startedAt: Date
-  status: 'running' | 'closed'
-}
+连接: wss://<proxyUrl>/colab/ssh      # WebSocket 二进制帧承载 SSH 协议
+请求头:
+  X-Colab-Runtime-Proxy-Token         # 认证
+  X-Colab-Client-Agent
+  X-Colab-Ssh-Pubkey                  # 本次连接授权的公钥
+用户: root
 ```
 
-与 exec 的 `activeExecution` 不同，shell 支持多个并发会话（`Map<number, ActiveShell>`，上限 `MAX_CONCURRENT_SHELLS = 10`）。每个 shell 独立持有自己的 WebSocket 和 Buffer。
+- 不能带 `Origin` 头，否则返回 403。
+- 密钥是每个 daemon 进程在内存中临时生成的 ed25519，不落盘。
+- 不校验主机密钥：每台 VM 的都是新的，对端身份由 TLS 与代理令牌保证。
 
-**多会话隔离 bootstrap**：`shell_open` 在 `connection.connect()` resolve 后、回 `shell_opened` 前，向 WebSocket 注入一行 tmux 切换命令：
+2026-12-24 在 CPU runtime 上实测的限制：
 
-```
-tmux kill-session -t cli-<shellId> 2>/dev/null; \
-tmux new-session -d -s cli-<shellId>; \
-tmux set-option -t cli-<shellId> status off; \
-tmux switch-client -t cli-<shellId>
-```
+| 限制 | 值 | 影响 |
+|---|---|---|
+| 每个 runtime 的 SSH 连接数 | 1（超出返回 429 `already-active-session`；其他账号等级未测） | 所有 shell 共用 daemon 的一条连接 |
+| 每条连接的通道数 | 10（sshd `MaxSessions`） | 每个 attach 占 1 个，命令排队共用 1 个，因此最多同时 attach 9 个 |
+| 客户端无响应后名额的释放时间 | 约 141 秒（仅测一次） | 遇到 429 时最多等 200 秒 |
 
-- `kill-session` 前置兜底：daemon 重启后 `nextShellId` 从 1 重排，若 runtime 上残留同名旧 session（上一代 daemon 异常断开造成的孤儿），先清掉避免 `switch-client` 接入旧 pane 的陈旧输出。`2>/dev/null` 吞掉"session 不存在"的正常错误。
-- `new-session -d`：后台新建，不立即 attach。
-- `set-option status off`：关闭 tmux 状态栏。CLI shell 不需要可视化状态栏，且状态栏文本会被 WebSocket 捕获并混入 buffer，污染 `--tail`/`--no-wait` 的 snapshot 输出。
-- `switch-client -t cli-<shellId>`：把当前 tmux client（也就是这条 WebSocket 对应的 session `0` 的 viewer）搬到新 session。此后这条 WebSocket 不再占用 session `0`，后续其他 shell 开 WebSocket 时的 `attach -d` 就不会踢到它。
+未 attach 的 shell 不占通道，总数上限为 50（`MAX_SHELLS`，包括刚退出、仍在保留期内的）。
 
-**Bootstrap 噪音抑制**：bootstrap 命令发出后，daemon `await` `SHELL_BOOTSTRAP_SETTLE_MS`（400ms），然后 `buffer.clear()` 丢弃 tmux redraw、新 pane 首屏 prompt 等噪音，再回 `shell_opened` 给 CLI。此时尚未发 `shell_opened`，没有任何 CLI client 能 attach，清 buffer 不会影响观察者。`--tail`/`--no-wait` snapshot 因此从干净状态开始。
+`SshConnection`（`terminal/ssh-connection.ts`）的行为：
 
-**tmux 不可用时的降级**：三条命令都去向 session `0` 的 bash。若 runtime 没有 tmux（极小概率，Colab 默认镜像都装了），`new-session` / `switch-client` 失败，shell 留在 session `0`——退化回单 shell 互斥的旧行为，shell 本身仍可用。
+- **按需建立**：第一次使用 `shell` 时才连接，之后保持并自动重连（指数退避，上限 30 秒；有请求在等待时上限 5 秒）。
+- **断线检测**：WebSocket 关闭时立即断开；半开连接由 SSH keepalive（15 秒 × 2）发现。
+- **等待时限**：请求在连接失败时继续等待，429 为 200 秒，401/403/404 为 20 秒（代理令牌过期时也返回 404，daemon 会很快换新），其他为 60 秒。已 attach 的 shell 不限时。
+- **命令串行**：`run()` 逐条执行。执行中断线时，只有标记为 `repeatable` 的只读命令会重跑，其他命令抛出 `ConnectionLostError`。
 
-**Session 生命周期**：
-- 正常退出（`exit` / Ctrl-D）：cli-<id> 内 bash 退出 → tmux 自动回收 session。无需额外处理。
-- 瞬时断连（WebSocket 丢失）：`TerminalConnection` 自动重连（指数退避，上限 30s，持续重试）。重连成功后 `onReconnected` 回调重新 `tmux switch-client -t cli-<id>`，shell 恢复。重连期间 shell list 显示 `reconnecting`。
-- 长时间断连：保留会话记录并持续尝试；不因五次失败而删除缓冲和会话。
-- daemon 关闭 shell 时不另发 `kill-session`：关闭时 WebSocket 已不可用，不存在可靠的 side channel；代价仅为小额 tmux session 残留，runtime 销毁即清空。
+#### 4.10.2 会话管理
 
-**输出分发逻辑**：WebSocket 收到数据时，同时写入 `buffer.append()` 和 `attachedSocket`（如果有）。CLI detach 后输出仍持续缓冲，re-attach 时通过 buffer 回放。
+`ShellManager`（`terminal/shell-manager.ts`）使用独立的 tmux 服务 `tmux -L colab-cli`，与 Colab 网页终端的 tmux 分开。shell N 对应会话 `cli-N`。
 
-**Snapshot 输出渲染**：`--no-wait` / `--tail` 模式通过 `buffer.getSnapshot(cols, rows, tailLines?)` 获取缓冲内容。tmux 向客户端转发屏幕重绘时主要使用 ANSI 光标定位（CUP `\x1b[r;cH`、CUU `\x1b[nA`、CHA `\x1b[1G` 等）而非裸 `\r`，单纯剥离 ANSI 会丢失"这一帧覆盖上一帧"的语义，导致 rich.progress / tqdm 多行进度面板在快照里变成大量重复行。因此 `getSnapshot` 将整段缓冲喂给内部 `VirtualScreen`（最小化的 VT 模拟器，覆盖 CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP、ED/EL、IL/DL、ICH/DCH/ECH、SU/SD、VPA、SCP/RCP、ESC 7/8/D/E/M/c 以及 CR/LF/BS/HT；DEC 私有模式 `\x1b[?...h/l`、SGR、OSC、字符集切换被消费后忽略），维护一个 `cols × rows` 的字符网格 + 滚动历史（上限 1000 行），最终把滚出顶部的行与当前屏幕可见行拼接为纯文本。`cols`/`rows` 来自 `shell_open` 的客户端终端尺寸（或默认 80×24），并随每次 `shell_resize` / streaming `shell_attach` 更新。`tailLines` 基于渲染后的行数截尾。交互式 attach 模式（streaming）仍直接透传原始数据（保留 ANSI 着色等），不经过 `VirtualScreen`。LF 按 LNM-on 处理（`\n` = CR+LF），以兼容 tmux 转发的 `\r\n` 与程序直写裸 `\n` 两种来源。未实现：DECSTBM 滚动区、备用屏幕缓冲（1049/47/1047）、CJK 宽字符列宽——这些在 snapshot 消费场景下罕见，可接受轻微错位。
+- **创建**：`new-session -d`，初始目录 `/content`。sshd 给的环境变量很少，所以先从 `/proc/1/environ` 补齐，与 kernel 和网页终端一致。ID 由 CLI 分配；如果 runtime 上已有同名会话，返回 `id_in_use`，CLI 换号重试。
+- **退出**：`remain-on-exit` 保留已退出的窗格，`pane-died` hook 先断开 attach 的客户端，5 分钟后删除会话。这期间仍可查看最终输出和退出码。
+- **历史**：每个 shell 50000 行（`HISTORY_LINES`）。attach 和不带 `--tail` 的快照取最近 1000 行。
+- **输入**（`shell send`）：`load-buffer -` 加 `paste-buffer -d -r`，按原字节写入终端。较新的 tmux 默认转义控制字符，需要 `-S` 关闭；旧版不认识 `-S`，会退回不带该参数的写法。
+- **快照**（`--no-wait` / `--tail`）：`capture-pane -p -J`。由 tmux 渲染，进度条只保留最终画面，长行不会被折断。
+- **列表**：读取 `tmux ls`。重连期间返回缓存并标为 `reconnecting`。
 
-**关闭后保留窗口**：shell 关闭或出错后不会立刻从 `shellState.shells` 删除，而是保留约 5 分钟。这样 `shell list` 和 `shell attach --no-wait` 仍可查看 `status=closed` 与最终缓冲输出；超时后再清理以释放内存。
+`servers.json` 的 `hasShells` 记录 runtime 上是否有 shell。`shell list` 只查询有 shell 或 daemon 正在运行的 runtime，必要时启动 daemon。
 
 #### 4.10.3 数据流：前台交互模式
 
 ```
-colab shell               Daemon                    Colab Runtime
-    |-- shell_open -------->|                           |
-    |                       |-- WS wss://.../colab/tty->|
-    |<-- shell_opened ------|                           |
-    |-- shell_attach ------>|  [attachedSocket=socket]  |
-    |<-- shell_attached ----|  [buffered=""]            |
-    |  [raw mode, live I/O] |                           |
-    |                       |                           |
-    |  [Ctrl+\]             |                           |
-    |-- shell_detach ------>|  [attachedSocket=null]    |
-    |  [exit]               |  [WS stays alive]        |
-    .                       |<-- {"data":"..."} ------->|
-    .                       |  [buffer.append()]        |
-                            .                           .
-colab shell attach 1       Daemon                    Colab Runtime
-    |-- shell_attach ------>|  [attachedSocket=new]    |
-    |<-- shell_attached ----|  [buffered=缓冲内容]      |
-    |  [write buffered]     |                           |
-    |  [raw mode, live I/O] |                           |
+colab shell attach 1       Daemon                      Colab Runtime
+    |-- shell_attach ------>|-- SSH exec（带 PTY） ------>|  输出历史
+    |                       |                            |  tmux attach -d
+    |<-- shell_output ------|<-- 通道数据 ----------------|
+    |-- shell_input ------->|-- 通道数据 ---------------->|
+    |-- shell_resize ------>|-- window-change ---------->|
+    |  [Ctrl+\]             |                            |
+    |-- shell_detach ------>|-- 关闭通道 ----------------->|  shell 继续运行
 ```
 
-关键点：`shell_open` **不设** `attachedSocket`——调用方决定是立即 attach（前台 `colab shell`）还是不 attach（后台 `colab shell -b`）。
-
-若另一个 CLI 客户端 attach 到同一 shell，daemon 会先向旧客户端发送 `shell_closed(reason="detached by another client")`，再把 `attachedSocket` 切换到新客户端，避免旧客户端静默失去输出。
+- `colab shell` 等于先 `shell_open` 再 `shell_attach`；`colab shell -b` 只做前一步。
+- 每个 shell 同时只有一个 attach。新的会顶掉旧的，旧客户端收到 `shell_closed(reason="detached by another client")`。
+- 连接断开时客户端收到 `shell_notice`，恢复后自动重新 attach，由 tmux 重画屏幕。断线期间的键盘输入被丢弃，不排队也不重放。
 
 #### 4.10.4 数据流：Agent 非阻塞模式
 
 Agent 的终端命令执行工具是阻塞的（如 Claude Code 的 Bash 工具），不能卡在交互式命令上。shell 提供完整的非阻塞 API：
 
 ```
-colab shell -b             Daemon                    Colab Runtime
-    |-- shell_open -------->|-- WS connect ----------->|
-    |<-- shell_opened ------|   {shellId: 1}            |
-    |  [print "1", exit]    |   [no attachedSocket]     |
-
-colab shell send 1         Daemon                    Colab Runtime
-  --data 'ls\n'            |                           |
-  (or piped stdin)         |                           |
-    |-- shell_send -------->|-- {"data":"ls\n"} ------>|
-    |  [exit immediately]   |<-- {"data":"file1..."} ---|
-                            |   [buffer.append()]       |
-
-colab shell attach 1       Daemon                    Colab Runtime
-  --no-wait                |                           |
-    |-- shell_attach ------>|                           |
-    |   {noWait: true}      |                           |
-    |<-- shell_attach_batch-|                           |
-    |   {buffered, status}  |                           |
-    |  [print, exit]        |                           |
+colab shell -b                     →  shell_open    →  shell_opened        打印 ID 后退出
+colab shell send 1 --data 'ls\n'   →  shell_send    →  shell_send_ack      写入远端终端后返回
+colab shell attach 1 --no-wait     →  shell_attach  →  shell_attach_batch  打印快照与状态后退出
 ```
 
-#### 4.10.5 WebSocket 自动重连与保活
+`shell_send_ack` 表示输入已写入远端终端，不表示命令已执行完。发送途中断线时无法判断是否送达，会报错并提示先查看输出，不自动重发。
 
-`TerminalConnection` 内置自动重连和 WebSocket ping 保活机制，防止 shell 因 Colab 端 `/colab/tty` 的空闲超时或网络抖动而静默关闭。设计参考 `KernelConnection.scheduleReconnect()`。
-
-**自动重连**（`scheduleReconnect()`）：
-- 触发条件：`onclose` 事件且非主动 `close()` 调用（即 `_closed === false`）
-- 策略：持续重试，指数退避，上限 30s
-- 重连成功后触发 `onReconnected` 回调，daemon 在此回调中重新 `tmux switch-client -t cli-<shellId>` 恢复 shell 会话
-- 重试不耗尽；主动 close 会取消重连
-
-**`onError` 语义**（避免与 reconnect 竞态）：
-- `ws` 库在连接建立后遇到 ECONNRESET 等异常时通常先 emit `'error'` 再 emit `'close'`。若此时无条件向上层回调 `onError`，会在 `scheduleReconnect` 触发前就被 daemon 标记为 `closed`
-- 因此 `connectWebSocket` 内跟踪 `opened` 标志：**仅在 pre-open 阶段**（握手失败）调用 `handlers.onError(err)`；post-open 的 error 只记录日志，交给随后的 `'close'` 事件驱动 reconnect。与 `KernelConnection` 的 "error 仅 log / close 驱动 reconnect" 模式等价
-- `server.ts onError` 另外用 `isReconnecting` 作二次兜底，抑制重连过程中连接尝试失败的噪音
-
-**ping 保活**（`startPing()`）：
-- 每 15 秒发送 WebSocket ping；10 秒未收到 pong 则 terminate 并重连。kernel 与 terminal 共用该机制
-- 只保护 WebSocket 连接本身。CLI 没有 runtime 级保活：VM 是否回收由后端根据 kernel 活动决定
-- Interval 使用 `.unref()` 不阻止 Node.js 退出
-
-**状态管理**：
-- `_closed`：主动关闭标志，`close()` 时设为 true，阻止后续重连
-- `_reconnecting`：正在重连标志
-- `connectWebSocket()`：从 `connect()` 提取的内部方法，重连时复用
-
-#### 4.10.6 输入模型：为什么不需要 exec 的 `--stdin`/`--interrupt`
+#### 4.10.5 输入模型：为什么不需要 exec 的 `--stdin`/`--interrupt`
 
 exec 的输入是 Jupyter kernel 协议的特殊机制（`input_request` → `stdin_reply`），中断是独立 REST API（`POST /api/kernels/<id>/interrupt`）。
 
-terminal 的输入是原生 TTY 字节流——**所有键盘输入**（包括信号）都是 WebSocket `{"data": ...}` 中的原始字节：
+terminal 的输入是原生 TTY 字节流——**所有键盘输入**（包括信号）都是原始字节：
 
 | 按键 | 字节 | 远端效果 |
 |------|------|---------|
@@ -915,21 +845,26 @@ terminal 的输入是原生 TTY 字节流——**所有键盘输入**（包括�
 
 因此 `colab shell send --signal INT` 只是 `--data "\x03"` 的易记别名，底层走同一代码路径。
 
-`shell_send` 现在采用显式 ack 语义：daemon 成功写入终端 WebSocket 后返回 `shell_send_ack`；如果 shell 不存在或已关闭则返回 `shell_error`。这样 CLI 不会把对失效 shell 的发送误判为成功。
+#### 4.10.6 为什么不用 `/colab/tty`
+
+2026-12-24 之前的实现移植自 colab-vscode，每个 shell 用一条 `/colab/tty` WebSocket。该端点总是接到 Colab 预启动的 tmux 会话 `0`，并踢掉上面已有的客户端，daemon 再键入命令切换到自己的会话。实测问题：
+
+- 并行打开 4 个 shell，全部报告成功，实际只建成 1 个。
+- 多个 shell 同时断线重连时互相踢下线。
+- 会话 `0` 有程序在运行时，切换命令会被键入该程序。
+- `exit` 后落回会话 `0`，状态仍显示 `running`，也拿不到退出码。
+- daemon 退出后，之前的 shell 无法找回。
+
+SSH 能直接执行 tmux 命令并拿到结果，不需要向终端键入命令，因此改用 SSH，且不保留旧方案作为后备。不提供 `/colab/ssh` 的旧 runtime 需要重建才能使用 `shell`。
 
 #### 4.10.7 源码溯源
 
-| colab-cli | colab-vscode 源文件 | 迁移说明 |
-|-----------|---------------------|---------|
-| `terminal/terminal-connection.ts` | `colab/terminal/colab-terminal-websocket.ts` (`ColabTerminalWebSocket`) | **移植 + 增强**：保留核心逻辑——WebSocket 连接 `wss://<proxy>/colab/tty`、JSON 消息格式（`{"data":...}` / `{"cols":N,"rows":N}`）、断线输入拒绝（避免误报成功或重放副作用）、disposed guard、readyState 检查。去掉：VS Code `EventEmitter`/`Disposable`/`Event` 接口 → 改为构造函数 `handlers` 回调；`ColabAssignedServer` → 改为 `getProxyUrl()`/`getToken()` getter（对齐 `KernelConnection` 模式）；`WebSocketClass` 注入（测试用）→ 直接 `import WebSocket`；`unexpected-response` handler（CLI 不需要 HTTP 响应体诊断）。新增：30s 连接超时、`connect()` 返回 `Promise<void>` 而非同步 void、`getProxyAgent()` 代理支持。**CLI 原创**：自动重连（指数退避，上限 30s，持续重试，参考 `KernelConnection.scheduleReconnect()`）、WebSocket ping/pong 检测（15s 间隔，10s 超时） |
-| `terminal/terminal-buffer.ts` | 无对应 | **全新**：colab-vscode 直接操作 VS Code Terminal 面板（输出即时渲染，无缓冲需求）。colab-cli 因 daemon detach/attach 模式需要缓冲历史输出，使用有界环形缓冲区（100KB 上限，chunk-level 淘汰）。`getContents(tailBytes?)` 供 streaming attach 按字节回放原始数据。`getSnapshot(cols, rows, tailLines?)` 供 `--no-wait`/`--tail` 调用：内部 `VirtualScreen` 是一个最小化 VT 模拟器（覆盖 tmux 实际转发的光标定位 CUU/CUD/CUF/CUB/CHA/CUP、EL/ED、IL/DL/ICH/DCH、SU/SD、VPA、SCP/RCP、ESC 7/8/D/E/M/c，以及 CR/LF/BS/HT；DEC 私有模式、SGR、OSC 消费后忽略），维护 `cols × rows` 字符网格 + 滚动历史（上限 1000 行），滚出屏幕的行入 scrollback，最后拼接为纯文本 —— 使 rich.progress / tqdm 多行进度面板在快照里折叠为最终可见状态，而不是把每一帧都当成独立行追加 |
-| `commands/shell.ts` `runShellSession()` | `colab/terminal/colab-pseudoterminal.ts` (`ColabPseudoTerminal`) | **重写**：colab-vscode 通过 VS Code `Pseudoterminal` 接口桥接（`handleInput()` → WS send、`onDidWrite` ← WS receive、`setDimensions()` → WS resize）。colab-cli 因无 VS Code API，直接操作 `process.stdin`（raw mode）和 `process.stdout`：stdin `data` → `shellInput`、`SIGWINCH` → `shellResize`、`shellStream` → stdout write。新增 `Ctrl+\` detach 拦截（colab-vscode 终端面板关闭即断开，无 detach 概念） |
-| `commands/shell.ts` 命令结构 | `colab/commands/terminal.ts` (`openTerminal()`) | **重写**：colab-vscode 仅一个 `openTerminal()` 入口（创建 VS Code 终端面板）。colab-cli 拆分为 5 个子命令（`shell`/`attach`/`list`/`send` + 共享 `runShellSession`）以支持 daemon bg/attach 和 Agent 非阻塞模式 |
-| `daemon/server.ts` shell 会话管理 | 无对应 | **全新**：daemon 侧 `ActiveShell` 状态管理、多会话并发（Map + 上限 10）、attachedSocket 路由、buffer 缓冲、`shell_open`/`shell_attach`/`shell_detach`/`shell_list`/`shell_send` 消息处理。`shell_open` 注入 tmux bootstrap（`kill-session`/`new-session -d`/`switch-client`）把每个 shell 搬到独立 `cli-<shellId>` session，规避 Colab `/colab/tty` 默认接入 session `0` 导致的新连接踢旧 client 问题 |
-| `daemon/protocol.ts` shell 消息 | 无对应 | **全新**：7 个 `ClientMessage` + 8 个 `ServerMessage` 变体，`ShellStatus`/`ShellListEntry` 类型。`shell_send_ack` 显式确认发送成功，避免向已失效 shell 发送时静默成功。设计参考 exec 的 IPC 消息模式 |
-| `daemon/client.ts` shell 方法 | 无对应 | **全新**：`shellOpen`/`shellAttach`/`shellAttachSnapshot`/`shellList`/`shellSend`/`shellStream` 等方法，模式对齐 exec 的 `execBackground`/`execAttach`/`execAttachSnapshot`/`execList` |
-
-**总结**：从 colab-vscode 直接移植的是 WebSocket 协议层（`terminal-connection.ts` ← `colab-terminal-websocket.ts`），保留了连接建立、消息编解码、pending queue 等核心逻辑，后增加了自动重连和 ping 保活（CLI 原创，参考 `KernelConnection`）。VS Code 终端面板的 PTY 桥接层（`colab-pseudoterminal.ts`）被完全重写为 CLI raw mode 交互。daemon 侧的会话管理、缓冲、IPC 协议、bg/attach 模式均为 colab-cli 全新实现——colab-vscode 没有对应概念（VS Code 终端面板关闭即断开，无 detach/re-attach 支持）。
+| colab-cli | 参考 | 说明 |
+|-----------|------|------|
+| `terminal/ssh-connection.ts` | google-colab-cli 的 SSH 支持 | 参考端点与请求头，实现为全新（`ssh2` + `ws`） |
+| `terminal/shell-manager.ts` | 无对应 | **全新** |
+| `commands/shell.ts` `runShellSession()` | colab-vscode `colab/terminal/colab-pseudoterminal.ts` | **重写**：直接操作 `process.stdin`（raw mode）和 `process.stdout`，新增 `Ctrl+\` detach |
+| `daemon/protocol.ts`、`daemon/client.ts` 的 shell 部分 | 无对应 | **全新** |
 
 ### 4.11 端口转发（Port Forwarding）
 
@@ -1242,12 +1177,12 @@ colab-vscode 使用的 Zod 版本允许直接传 TS enum 对象给 `z.enum()`。
 - [x] `drive download` 断点续传：HTTP Range + 自描述 `.part` 文件，无 state 文件（见 §5.4）
 - [x] 图片输出：守护进程内由 `image-saver.ts` 立即持久化到 `~/.config/colab-cli/outputs/<serverId>/`，`--output-dir` 可指定目录（CLI 端解析为绝对路径后传递给守护进程）；CLI 端 `terminal-renderer` 仅打印 savedPaths 路径
 - [x] stdin 透传 + Ctrl+C 中断：拦截 `input_request` → readline/raw mode 获取用户输入 → `input_reply`；Ctrl+C → `interrupt` → kernel 中断 → 渲染 traceback
-- [x] 守护进程内 WebSocket 自动重连（Kernel + Terminal 均已实现，指数退避 + ping 保活）
+- [x] 守护进程内自动重连（kernel WebSocket 与 shell 的 SSH 连接，指数退避 + 保活检测）
 - [x] `--json` 输出模式（结构化输出）— 全局 `--json` flag，非 exec/shell 命令通过 `createSpinner()` + `jsonResult()` 支持；登录命令（auth login / drive login / drive-mount login）在 `--json` 模式下非阻塞：输出 `auth_required` 事件（含 URL 和超时）后立即退出，后台守护进程等待 OAuth 回调完成凭证存储。`exec` 和 `shell` 不支持 `--json`（exec 打印警告并忽略），因为它们依赖交互式终端进行流式输出、stdin 透传和 Ctrl+C 中断
 - [x] `colab drive-mount`：自动 Drive 挂载（伪 GCE metadata server + DriveFS，一次授权后免浏览器）
 - [x] `runtime versions`：查看可用 runtime 版本及环境详情（Python、PyTorch 等），`runtime create --version` 指定版本
 - [x] Ctrl+C 中断 kernel 执行：exec 期间 Ctrl+C → `client.interrupt()` → daemon → `POST /api/kernels/<id>/interrupt` → kernel 发回 KeyboardInterrupt traceback → CLI 渲染后正常退出；第二次 Ctrl+C force exit
-- [x] `colab shell`（实验性）：在 runtime 上开启交互式 Shell。从 colab-vscode 移植 WebSocket 协议层（`/colab/tty`），通过 daemon 代理实现 bg/attach 模式。支持人类交互（raw mode）和 Agent 非阻塞模式（`-b` / `attach --no-wait` / `send`）。`Ctrl+\` detach，daemon 持有 WebSocket；`shell attach` 回放缓冲输出并恢复实时流。`shell send --data/--signal` 向 detached shell 注入原始字节或信号
+- [x] `colab shell`：在 runtime 上开启交互式 Shell。通过 SSH（`/colab/ssh`）操作远端 tmux 会话，支持人类交互（raw mode）和 Agent 非阻塞模式（`-b` / `attach --no-wait` / `send`）。`Ctrl+\` detach；shell 不受断线和 daemon 重启影响。见 §4.10
 - [ ] `runtime available` 补充不可用加速器信息：`GET /v1/user-info` 响应中已包含 `ineligibleAccelerators` 数组（与 `eligibleAccelerators` 并列），当前 `colab/api.ts` 的 Zod schema 已解析该字段但命令输出中未展示。可在 `runtime available` 输出末尾增加"因订阅等级不可用"列表，帮助用户了解升级路径。参考：`colab-vscode/src/colab/api.ts`（`UserInfo.ineligibleAccelerators: z.array(Accelerator)`）
 - [ ] runtime 信息缓存/展示优化
 - [ ] `daemon status` 命令：查看守护进程状态
@@ -1454,8 +1389,8 @@ colab-cli 的协议层源自 colab-vscode 扩展。以下为关键对照：
 | `commands/drive-mount.ts` | 无对应 | **全新**：Drive 挂载子命令（login/logout/mount/status） |
 | `drive/mount-auth.ts` | 无对应 | **全新**：DriveFS OAuth 凭据管理（环境变量驱动） |
 | `drive/mount.ts` | 无对应 | **全新**：Drive 挂载执行（伪 GCE metadata server + DriveFS 启动脚本） |
-| `terminal/terminal-connection.ts` | `colab/terminal/colab-terminal-websocket.ts` | **移植**：去掉 VS Code `Disposable`/事件系统，保留 WebSocket 连接逻辑（`wss://<proxy>/colab/tty`）、pending message queue、JSON 消息格式（`{"data":...}` / `{"cols":N,"rows":N}`）。复用 `getProxyAgent()` 和 `COLAB_RUNTIME_PROXY_TOKEN_HEADER` |
-| `terminal/terminal-buffer.ts` | 无对应 | **全新**：有界环形缓冲区（默认 100KB）缓存终端输出。`getContents(tailBytes?)` 供 streaming attach 回放原始字节；`getSnapshot(cols, rows, tailLines?)` 供 `--no-wait`/`--tail` 将整段缓冲喂给内部 `VirtualScreen`（最小化 VT 模拟器）渲染为纯文本——必要的是解释 tmux 转发的光标定位序列（CUU/CUD/CHA/CUP 等），否则多行进度面板刷新帧会累积成重复行 |
+| `terminal/ssh-connection.ts` | 无对应（参考 google-colab-cli） | **全新**：到 `/colab/ssh` 的 SSH 连接，见 §4.10 |
+| `terminal/shell-manager.ts` | 无对应 | **全新**：基于远端 tmux 的 shell 会话管理，见 §4.10 |
 | `commands/shell.ts` | `colab/commands/terminal.ts` | **重写**：原始入口仅调用 `openTerminal()` 创建 VS Code 终端面板。CLI 版重新实现为 daemon IPC 模式：`shellCommand`（前台/后台）、`shellAttachCommand`（流式/快照）、`shellListCommand`、`shellSendCommand`、`runShellSession`（raw mode 交互循环） |
 | `port-forward/token-refresher.ts` | `colab/connection-refresher.ts` | **参考**：定时刷新模式，去掉 `updateServerToken()` 持久化，新增 `port` 参数 |
 | `port-forward/forwarder.ts` | 无对应 | **全新**：`http-proxy` 反向代理，注入 token header，HTTP + WebSocket |
@@ -1468,7 +1403,7 @@ colab-cli 的协议层源自 colab-vscode 扩展。以下为关键对照：
 
 | 功能 | colab-vscode 源文件 | 关键类 / 方法 |
 |---|---|---|
-| ~~交互式终端 WebSocket~~ | ~~`colab/terminal/colab-terminal-websocket.ts`~~ | ~~已实现~~：移植为 `terminal/terminal-connection.ts`，通过 daemon 代理 WebSocket 连接 |
+| ~~交互式终端 WebSocket~~ | ~~`colab/terminal/colab-terminal-websocket.ts`~~ | ~~不采用~~：shell 改用 SSH，见 §4.10.6 |
 | ~~终端 PTY 仿真（输入/resize/输出）~~ | ~~`colab/terminal/colab-pseudoterminal.ts`~~ | ~~已实现~~：VS Code PTY 接口不适用于 CLI；改为 `commands/shell.ts` 的 `runShellSession()` 直接操作 `process.stdin` raw mode |
 | ~~终端命令入口~~ | ~~`colab/commands/terminal.ts`~~ | ~~已实现~~：`commands/shell.ts` 提供 `shell` / `shell attach` / `shell list` / `shell send` 子命令 |
 | ~~内核中断~~ | ~~`jupyter/client/generated/apis/KernelsApi.ts`~~ | ~~已实现~~：exec 期间 Ctrl+C → `client.interrupt()` → daemon → kernel interrupt |

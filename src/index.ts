@@ -63,7 +63,6 @@ import {
   driveMoveCommand,
 } from './commands/drive.js';
 import { DriveAuthManager } from './drive/auth.js';
-import { MountAuthManager } from './drive/mount-auth.js';
 import {
   driveMountLoginCommand,
   driveMountLogoutCommand,
@@ -376,9 +375,9 @@ const shellCmd = program
 
 shellCmd
   .command('attach <id>')
-  .description('attach to a shell session (replay buffer + stream live output)')
-  .option('--no-wait', 'print buffered output and exit immediately')
-  .option('--tail <n>', 'only last N lines of rendered output (implies --no-wait)', parseInt)
+  .description('attach to a shell session (show recent output, then stream live)')
+  .option('--no-wait', 'print recent output and status, then exit')
+  .option('--tail <n>', 'only last N lines of output (implies --no-wait)', parseInt)
   .action(async (id: string, opts) => {
     await ensureLoggedIn();
     await shellAttachCommand(parseInt(id, 10), {

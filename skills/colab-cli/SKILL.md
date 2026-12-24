@@ -182,11 +182,13 @@ colab shell send 1 --signal INT
 ```
 
 - Use `colab shell` for a foreground interactive terminal on the latest runtime (or add `--endpoint <endpoint>` when the target matters).
-- Use `colab shell --background` when the caller cannot block on an interactive TTY; it prints a shell ID and leaves the daemon attached to `/colab/tty`.
-- Multiple shell sessions on the same runtime run in parallel and are independent — opening a new shell does not disturb existing ones, and each has its own output buffer.
+- Use `colab shell --background` when the caller cannot block on an interactive TTY; it prints a shell ID and exits while the shell keeps running on the runtime.
+- Multiple shell sessions on the same runtime run in parallel and are independent — opening a new shell does not disturb existing ones, and each keeps its own history. A runtime takes up to 50 shells, of which 9 can be attached (streaming) at a time; `--no-wait`, `--tail` and `send` do not count.
+- Shells run in tmux on the runtime. They survive network drops, sleep and daemon restarts, and an attached shell resumes by itself.
+- The first shell command on a runtime takes several seconds to connect. If it reports HTTP 429, an earlier connection has not been released yet; the command keeps retrying for about 3 minutes, so let it run.
 - Use `colab shell list` to inspect active shell sessions and whether a client is currently attached.
-- Use `colab shell attach <id> --no-wait` to print buffered output immediately and exit. Use `--tail <n>` to return only the last N lines.
-- Use `colab shell attach <id>` to replay buffered output and continue streaming live output. If another client is already attached, it will be detached and notified.
+- Use `colab shell attach <id> --no-wait` to print recent output (up to about 1000 lines) and the status, then exit. Use `--tail <n>` to return the last N lines instead (up to 50000). Once the shell has exited, the status includes its exit code.
+- Use `colab shell attach <id>` to show recent output and continue streaming live output. If another client is already attached, it will be detached and notified.
 - Use `colab shell send <id> --data ...` to inject raw bytes into a detached shell. Escape sequences such as `\\n` and `\\x03` are supported. For simple values, prefer single quotes to avoid bash expanding `$`, `!`, `` ` ``, etc.
 - **For complex commands** with nested quotes, `$()`, or `$VAR`, omit `--data` and pipe via stdin (e.g. heredoc) to bypass all local shell escaping. Stdin input is sent raw without escape processing:
   ```bash
@@ -196,7 +198,8 @@ colab shell send 1 --signal INT
   ```
 - Use `colab shell send <id> --signal INT|EOF|TSTP|QUIT` for common control characters. `INT` is Ctrl+C, `EOF` is Ctrl+D, `TSTP` is Ctrl+Z, and `QUIT` maps to Ctrl+\.
 - In a foreground shell session, `Ctrl+\` is intercepted locally to detach the CLI without sending the byte to the remote shell.
-- Closed shell sessions remain visible briefly so users can inspect final buffered output before daemon cleanup evicts them.
+- Shells that exited stay visible for 5 minutes with their final output and exit code, then disappear.
+- If `send` reports that the connection was lost while sending, check the output with `--no-wait` before sending again: the input may have arrived.
 
 ### Port Forwarding
 
@@ -302,7 +305,7 @@ When `COLAB_KAGGLE_URL` is set, `colab` drives a running Kaggle notebook session
 - Resumable Drive upload state is stored under `~/.config/colab-cli/drive-uploads/`.
 - Image outputs from `exec` are saved under `~/.config/colab-cli/outputs/<serverId>/`.
 - Execution history (background and foreground) is stored under `~/.config/colab-cli/exec-logs-<server-id>/`.
-- If `colab shell send` reports that the shell was not found or is closed, the daemon has already cleaned it up or the shell has exited; run `colab shell list` to confirm the current shell IDs.
+- If `colab shell send` reports that the shell was not found or is closed, the shell has exited; run `colab shell list` to confirm the current shell IDs.
 - `colab shell attach --tail <n>` counts lines, not bytes. Progress bars (pip, `tqdm`, `hf download`, etc.) collapse to their final visible state in the snapshot, so it is safe to parse as plain text.
 - If a Drive command fails because the input looks like a filename instead of an ID, run `colab drive list` first and use the actual file or folder ID.
 - If `input()` prompts are not appearing or return empty, check that stdin is a TTY. In non-TTY mode (piped input, CI), prompts are skipped and empty strings are returned.

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { KernelConnection } from '../.test-build/jupyter/kernel-connection.js';
-import { TerminalConnection } from '../.test-build/terminal/terminal-connection.js';
 import { monitorWebSocket, reconnectDelay } from '../.test-build/utils/websocket-health.js';
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -76,42 +75,33 @@ test('kernel reconnect keeps identity and drains reply-before-output replay with
   assert.ok(output.some(o => o.executionState === 'reconnecting'));
 });
 
-for (const kind of ['kernel', 'terminal']) {
-  test(`${kind} recovers after more than five failures and stops retries on close`, async t => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    let closed = 0, reconnected = 0, attempts = 0;
-    const c = kind === 'kernel' ? kernel('unused') : new TerminalConnection(() => '', () => '', {
-      onData() {}, onOpen() {}, onClose() { closed++; }, onError() {},
-      onReconnected() { reconnected++; },
-    });
-    c.connectWebSocket = async () => {
-      attempts++;
-      if (attempts <= 7) throw new Error('offline');
-      c.ws = { readyState: 1, removeAllListeners() {}, on() {}, terminate() {} };
-    };
-    c.scheduleReconnect(1006, 'offline');
-    for (let i=0;i<8;i++) {
-      t.mock.timers.tick(30000);
-      for (let n=0;n<5;n++) await Promise.resolve();
-    }
-    assert.equal(attempts, 8);
-    assert.equal(c.isConnected, true);
-    assert.equal(c.isReconnecting, false);
-    assert.equal(closed, 0);
-    if (kind === 'terminal') assert.equal(reconnected, 1);
-    c.close();
-    t.mock.timers.tick(1000000);
-    assert.equal(attempts, 8);
-    assert.equal(reconnectDelay(1000), 30000);
-  });
-}
+test('kernel recovers after more than five failures and stops retries on close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  const c = kernel('unused');
+  c.connectWebSocket = async () => {
+    attempts++;
+    if (attempts <= 7) throw new Error('offline');
+    c.ws = { readyState: 1, removeAllListeners() {}, on() {}, terminate() {} };
+  };
+  c.scheduleReconnect(1006, 'offline');
+  for (let i=0;i<8;i++) {
+    t.mock.timers.tick(30000);
+    for (let n=0;n<5;n++) await Promise.resolve();
+  }
+  assert.equal(attempts, 8);
+  assert.equal(c.isConnected, true);
+  assert.equal(c.isReconnecting, false);
+  c.close();
+  t.mock.timers.tick(1000000);
+  assert.equal(attempts, 8);
+  assert.equal(reconnectDelay(1000), 30000);
+});
 
-test('terminal and stdin reject disconnected input instead of silently acknowledging it', async () => {
-  const c = new TerminalConnection(() => '', () => '', { onData() {}, onOpen() {}, onClose() {}, onError() {} });
-  await assert.rejects(c.send('dangerous command\n'), /not sent/);
+test('stdin rejects disconnected input instead of silently acknowledging it', async () => {
   const k = kernel('');
   await assert.rejects(k.sendStdinReply('answer'), /not sent/);
-  c.close(); k.close();
+  k.close();
 });
 
 test('execute_reply error cannot become success when its IOPub error was lost', async t => {
@@ -144,45 +134,20 @@ test('missing final messages keep execution reserved; unrelated idle is not succ
   k.close(); await rejected;
 });
 
-test('terminal restores its session before accepting new input', { timeout: 10000 }, async t => {
-  const [wss,url]=await server(t);let connections=0;const received=[];
-  let restored;const ready=new Promise(r=>restored=r);
-  const c=new TerminalConnection(()=>url,()=>'',{
-    onData(){},onOpen(){},onClose(){},onError(){},
-    async onReconnected(sendInput){
-      await assert.rejects(c.send('must not reach default terminal'),/not sent/);
-      await sendInput('restore original tmux');restored();
-    },
-  });t.after(()=>c.close());
-  wss.on('connection',ws=>{
-    connections++;
-    ws.on('message',raw=>received.push(JSON.parse(raw).data));
-    if(connections===1)setTimeout(()=>ws.terminate(),10);
-  });
-  await c.connect();await ready;await delay(10);await c.send('user input');await delay(10);
-  assert.deepEqual(received,['restore original tmux','user input']);
-});
-
 test('transport write failures propagate to callers', async () => {
   const socket={readyState:1,send(_data,callback){callback(new Error('write failed'));}};
   const k=kernel('');k.ws=socket;
   await assert.rejects(k.sendStdinReply('answer'),/write failed/);
-  const c=new TerminalConnection(()=>'',()=>'',{});c.ws=socket;
-  await assert.rejects(c.send('input'),/write failed/);
 });
 
-for (const kind of ['kernel', 'terminal']) {
-  test(`${kind} close cancels an opening handshake without unhandled errors`, async t => {
-    const { createServer } = await import('node:http');
-    const server=createServer();
-    server.listen(0,'127.0.0.1');await once(server,'listening');
-    let incoming;const upgrade=new Promise(resolve=>server.on('upgrade',(_req,socket)=>{incoming=socket;resolve();}));
-    t.after(()=>{incoming?.destroy();server.close();});
-    const url=`http://127.0.0.1:${server.address().port}`;
-    const c=kind==='kernel'?kernel(url):new TerminalConnection(()=>url,()=>'',{onData(){},onOpen(){},onClose(){},onError(){}});
-    const pending=c.connectWebSocket();
-    const rejected=assert.rejects(pending,/cancelled/);
-    await upgrade;c.close();await rejected;
-    assert.equal(c.isReconnecting,false);
-  });
-}
+test('kernel close cancels an opening handshake without unhandled errors', async t => {
+  const { createServer } = await import('node:http');
+  const server=createServer();
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  let incoming;const upgrade=new Promise(resolve=>server.on('upgrade',(_req,socket)=>{incoming=socket;resolve();}));
+  t.after(()=>{incoming?.destroy();server.close();});
+  const c=kernel(`http://127.0.0.1:${server.address().port}`);
+  const rejected=assert.rejects(c.connectWebSocket(),/cancelled/);
+  await upgrade;c.close();await rejected;
+  assert.equal(c.isReconnecting,false);
+});

@@ -11,7 +11,7 @@ export class LoopbackServer {
   private isDisposed = false;
   private readonly sockets = new Set<http.IncomingMessage['socket']>();
 
-  constructor(private readonly handler: LoopbackHandler) {
+  constructor(handler: LoopbackHandler) {
     this.server = http.createServer();
     this.server.on('connection', (socket) => {
       this.sockets.add(socket);

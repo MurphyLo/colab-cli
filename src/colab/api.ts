@@ -227,21 +227,6 @@ export type CreateRuntimeOperation = z.infer<typeof CreateRuntimeOperationSchema
 /** The JSON body of a failed Google API request. */
 export const ApiErrorBodySchema = z.object({ error: StatusSchema });
 
-export const KernelSchema = z
-  .object({
-    id: z.string(),
-    name: z.string(),
-    last_activity: z.string(),
-    execution_state: z.string(),
-    connections: z.number(),
-  })
-  .transform(({ last_activity, execution_state, ...rest }) => ({
-    ...rest,
-    lastActivity: last_activity,
-    executionState: execution_state,
-  }));
-export type Kernel = z.infer<typeof KernelSchema>;
-
 export interface CredentialsPropagationResult {
   success: boolean;
   /** Where the user grants consent, when that is what is missing. */
@@ -258,7 +243,6 @@ export const MemorySchema = z
     totalBytes: totalBytes ?? 0,
     freeBytes: freeBytes ?? 0,
   }));
-export type Memory = z.infer<typeof MemorySchema>;
 
 /** Information about a GPU on a Colab runtime. */
 export const GpuInfoSchema = z
@@ -275,7 +259,6 @@ export const GpuInfoSchema = z
     memoryUsedBytes: memoryUsedBytes ?? 0,
     memoryTotalBytes: memoryTotalBytes ?? 0,
   }));
-export type GpuInfo = z.infer<typeof GpuInfoSchema>;
 
 /** Information about a filesystem on a Colab runtime. */
 export const FilesystemSchema = z
@@ -289,7 +272,6 @@ export const FilesystemSchema = z
     totalBytes: totalBytes ?? 0,
     usedBytes: usedBytes ?? 0,
   }));
-export type Filesystem = z.infer<typeof FilesystemSchema>;
 
 /** Information about a disk on a Colab runtime. */
 export const DiskSchema = z.object({
@@ -297,7 +279,6 @@ export const DiskSchema = z.object({
     (filesystem) => filesystem ?? { totalBytes: 0, usedBytes: 0 },
   ),
 });
-export type Disk = z.infer<typeof DiskSchema>;
 
 /** The schema for resources (RAM, disk, GPU) on a Colab runtime. */
 export const ResourcesSchema = z.object({

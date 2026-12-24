@@ -119,7 +119,6 @@ function isRetryableConnectFailure(status: number | undefined): boolean {
 export class KernelConnection {
   private ws?: WebSocket;
   private kernelId?: string;
-  private sessionId?: string;
   private clientSessionId: string;
   private _jupyterClient?: ProxiedJupyterClient;
   private _lastProxyUrl?: string;
@@ -290,7 +289,6 @@ export class KernelConnection {
     }
 
     this.kernelId = session.kernel?.id;
-    this.sessionId = session.id;
     if (!this.kernelId) {
       throw new Error('Failed to create kernel session');
     }
@@ -475,10 +473,6 @@ export class KernelConnection {
 
   get isConnected(): boolean {
     return this.ws !== undefined && this.ws.readyState === WebSocket.OPEN;
-  }
-
-  get isRestarting(): boolean {
-    return this._restarting;
   }
 
   get isReconnecting(): boolean {

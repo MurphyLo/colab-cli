@@ -15,6 +15,15 @@ import type {
 import { encode } from './protocol.js';
 import { getSocketPath, isDaemonRunning, startDaemon } from './lifecycle.js';
 
+/** Told about connection trouble while a shell request waits. */
+export type ShellNotice = (message: string) => void;
+
+export class ShellRequestError extends Error {
+  constructor(message: string, readonly code?: 'id_in_use') {
+    super(message);
+  }
+}
+
 export class DaemonClient {
   private socket?: net.Socket;
   private rl?: readline.Interface;
@@ -188,12 +197,9 @@ export class DaemonClient {
 
   // ── Shell session methods ──
 
-  async shellOpen(cols: number, rows: number, shellId?: number): Promise<number> {
-    this.send({ type: 'shell_open', cols, rows, ...(shellId !== undefined ? { shellId } : {}) });
-    const msg = await this.nextMessage();
-    if (msg.type === 'shell_opened') return msg.shellId;
-    if (msg.type === 'shell_error') throw new Error(msg.message);
-    throw new Error(`Unexpected response: ${msg.type}`);
+  async shellOpen(cols: number, rows: number, shellId: number, onNotice?: ShellNotice): Promise<void> {
+    this.send({ type: 'shell_open', cols, rows, shellId });
+    await this.shellReply('shell_opened', onNotice);
   }
 
   shellInput(shellId: number, data: string): void {
@@ -208,54 +214,60 @@ export class DaemonClient {
     this.send({ type: 'shell_detach', shellId });
   }
 
-  /** Streaming attach — returns buffered output, then use shellStream() for live data. */
-  async shellAttach(shellId: number, cols: number, rows: number): Promise<string> {
+  /** Attaches to a shell and yields its messages until it closes. */
+  async *shellAttach(
+    shellId: number,
+    cols: number,
+    rows: number,
+  ): AsyncGenerator<Extract<ServerMessage, { type: 'shell_output' | 'shell_notice' | 'shell_closed' }>> {
     this.send({ type: 'shell_attach', shellId, cols, rows });
-    const msg = await this.nextMessage();
-    if (msg.type === 'shell_attached') return msg.buffered;
-    if (msg.type === 'shell_error') throw new Error(msg.message);
-    throw new Error(`Unexpected response: ${msg.type}`);
+    while (true) {
+      const msg = await this.nextMessage();
+      if (msg.type === 'shell_error') throw new Error(msg.message);
+      if (msg.type !== 'shell_output' && msg.type !== 'shell_notice' && msg.type !== 'shell_closed') {
+        continue;
+      }
+      yield msg;
+      if (msg.type === 'shell_closed') return;
+    }
   }
 
-  /** Snapshot attach — returns buffered output + status immediately, no live streaming. */
-  async shellAttachSnapshot(
+  /** What a shell shows now, without attaching to it. */
+  async shellSnapshot(
     shellId: number,
     tail?: number,
-  ): Promise<{ buffered: string; status: ShellStatus }> {
+    onNotice?: ShellNotice,
+  ): Promise<{ buffered: string; status: ShellStatus; exitCode?: number }> {
     this.send({
       type: 'shell_attach',
       shellId,
       noWait: true,
       ...(tail !== undefined ? { tail } : {}),
     });
-    const msg = await this.nextMessage();
-    if (msg.type === 'shell_attach_batch') {
-      return { buffered: msg.buffered, status: msg.status };
-    }
-    if (msg.type === 'shell_error') throw new Error(msg.message);
-    throw new Error(`Unexpected response: ${msg.type}`);
+    return this.shellReply('shell_attach_batch', onNotice);
   }
 
-  async shellList(): Promise<ShellListEntry[]> {
-    this.send({ type: 'shell_list' });
-    const msg = await this.nextMessage();
-    if (msg.type === 'shell_list_result') return msg.shells;
-    throw new Error(`Unexpected response: ${msg.type}`);
+  /** All shells of the runtime, or just the given one if it is there. */
+  async shellList(shellId?: number, onNotice?: ShellNotice): Promise<ShellListEntry[]> {
+    this.send({ type: 'shell_list', ...(shellId !== undefined ? { shellId } : {}) });
+    return (await this.shellReply('shell_list_result', onNotice)).shells;
   }
 
-  async shellSend(shellId: number, data: string): Promise<void> {
+  async shellSend(shellId: number, data: string, onNotice?: ShellNotice): Promise<void> {
     this.send({ type: 'shell_send', shellId, data });
-    const msg = await this.nextMessage();
-    if (msg.type === 'shell_error') throw new Error(msg.message);
-    if (msg.type !== 'shell_send_ack') throw new Error(`Unexpected response: ${msg.type}`);
+    await this.shellReply('shell_send_ack', onNotice);
   }
 
-  /** Consume live shell output messages until shell_closed. */
-  async *shellStream(): AsyncGenerator<ServerMessage> {
+  private async shellReply<T extends ServerMessage['type']>(
+    type: T,
+    onNotice?: ShellNotice,
+  ): Promise<Extract<ServerMessage, { type: T }>> {
     while (true) {
       const msg = await this.nextMessage();
-      yield msg;
-      if (msg.type === 'shell_closed') return;
+      if (msg.type === 'shell_notice') onNotice?.(msg.message);
+      else if (msg.type === 'shell_error') throw new ShellRequestError(msg.message, msg.code);
+      else if (msg.type === type) return msg as Extract<ServerMessage, { type: T }>;
+      else throw new Error(`Unexpected response: ${msg.type}`);
     }
   }
 

@@ -4,7 +4,7 @@
 
 上游仓库本地路径：`/Users/lorne/dev26/colab-runtime-2/colab-vscode`
 
-同时参考另一个官方项目 [google-colab-cli](https://github.com/googlecolab/google-colab-cli)（Python），本地路径：`/Users/lorne/dev26/colab-runtime-2/google-colab-cli`。它不是移植来源，只用来核对后端行为。
+同时参考另一个官方项目 [google-colab-cli](https://github.com/googlecolab/google-colab-cli)（Python），本地路径：`/Users/lorne/dev26/colab-runtime-2/google-colab-cli`。它不是移植来源，只用来核对后端行为（`shell` 使用的 `/colab/ssh` 端点也是参考它得知的）。
 
 ---
 
@@ -124,6 +124,13 @@ colab-cli 的 `RuntimeManager.destroy()` 目前直接删除 runtime，不做会�
 ### 2026-12-24 同步 `def5864` fix: answer a malformed redirect instead of throwing (#715)
 
 - `auth/loopback-server.ts`：处理函数抛错时返回 400，不再以未捕获异常中断登录
+
+### 2026-12-24 `shell` 不再沿用上游的 `/colab/tty`
+
+- 改为 SSH（`/colab/ssh`）加远端 tmux，`terminal/terminal-connection.ts`、`terminal/terminal-buffer.ts` 已删除。原因与设计见 [DEVELOPMENT.md](DEVELOPMENT.md) §4.10
+- 上游 `src/colab/terminal/` 的后续变更不再需要同步
+- 依赖：新增 `ssh2`，移除 `@xterm/headless`
+- 已在 CPU runtime 上验证：并行打开、输入、退出码、attach、杀掉 daemon 后找回、断线与休眠后恢复。**未验证**：旧版本镜像、GPU/TPU runtime、其他订阅等级的 SSH 连接数
 
 ### 2026-12-24 其他
 

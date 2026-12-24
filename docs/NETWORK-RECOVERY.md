@@ -2,8 +2,9 @@
 
 Network changes do not restart the remote runtime or resubmit Python code.
 
-- Kernel and terminal WebSockets ping every 15 seconds, terminating a socket if
-  its pong is missing for 10 seconds. This detects a half-open transport, not
+- Kernel WebSockets ping every 15 seconds, terminating a socket if its pong is
+  missing for 10 seconds. The SSH connection used by shells sends keepalives
+  every 15 seconds and drops after two go unanswered. This detects a half-open transport, not
   necessarily a stalled backend behind a responsive proxy.
 - Reconnect attempts continue with exponential delays capped at 30 seconds.
   Explicit connection close / kernel restart cancels outstanding recovery.
@@ -23,11 +24,16 @@ Network changes do not restart the remote runtime or resubmit Python code.
   before the server noticed the disconnect may be absent. Connection warnings
   stay in the execution log. Offline buffering was behaviorally verified on an
   isolated CPU runtime; it is not a guarantee for every Colab runtime.
-- Terminal recovery sends the original tmux attachment command before accepting
-  user input. `shell list` reports `reconnecting`. Input during disconnect or
-  recovery is rejected, not queued or replayed. Send acknowledgements wait for
-  the WebSocket write callback: this confirms local transport acceptance, not
-  remote command execution. A network failure after acceptance is ambiguous.
+- Shells are tmux sessions on the runtime, so they keep running and keep their
+  output while the connection is down, and a new daemon finds them again. Once
+  reconnected, attached shells are attached again and tmux redraws the screen.
+  `shell list` reports `reconnecting`. Keys typed during a disconnect are
+  dropped, not queued or replayed. `shell send` is acknowledged after the input
+  was written to the remote terminal; if the connection drops while sending, it
+  reports that the outcome is unknown and does not retry.
+- The backend may count a dropped SSH connection for a few minutes and refuse a
+  new one with HTTP 429. Requests keep trying for up to 200 seconds, attached
+  shells for as long as it takes.
 - Stdin send failures preserve the pending prompt. Detaching the CLI also keeps
   pending stdin so `exec send --stdin` or a subsequent attach can answer it.
 - File metadata / directory operations and upload / download requests retry
@@ -67,16 +73,18 @@ loss cannot be repaired by local checkpoints. Input delivery acknowledged by
 the local WebSocket is not a guarantee of remote receipt. Stdin values/passwords
 are not checkpointed or automatically resent.
 
-Shell/tmux adoption and resuming an entire `fs` transfer are outside this change.
+Resuming an entire `fs` transfer is outside this change.
 Only the kernel execution steps within chunked transfers use this tracking.
 
 `npm test` compiles to `.test-build` and runs local mock-server / fault tests.
 It does not contact Colab, read credentials, or restart any daemon. Tests cover
 half-open sockets, repeated retry failure, original-session replay (including
-reply-before-output ordering), uncertain completion, input errors, tmux restore
-ordering and atomic downloads. Adoption tests kill and replace real child
+reply-before-output ordering), uncertain completion, input errors and
+atomic downloads. Adoption tests kill and replace real child
 processes at output, completion, stdin and auth boundaries, and exercise the
-daemon's IPC attach/send and shutdown paths against a local mock backend.
+daemon's IPC attach/send and shutdown paths against a local mock backend. Shell
+tests run the real SSH client against a local SSH server and need `tmux` and
+`python3` on this computer.
 
 `npm run build` updates `dist`; `npm link` only updates the executable link.
 Neither replaces the code already loaded by a running daemon. Deploy the new

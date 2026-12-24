@@ -18,7 +18,7 @@ export class ProxiedJupyterClient {
 
   constructor(
     basePath: string,
-    private readonly getProxyToken: () => Promise<string>,
+    getProxyToken: () => Promise<string>,
   ) {
     this.clientConfig = new Configuration({
       basePath,

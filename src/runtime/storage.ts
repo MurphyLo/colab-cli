@@ -22,6 +22,8 @@ const StoredServerSchema = z.object({
   dateAssigned: z.coerce.date(),
   kernelName: z.string().optional().default('python3'),
   note: z.string().optional(),
+  /** Shells were left on the runtime, so `shell list` has to ask it. */
+  hasShells: z.boolean().optional(),
 });
 
 export type StoredServer = z.infer<typeof StoredServerSchema>;
@@ -75,6 +77,14 @@ export function updateServerNote(id: UUID, note: string | undefined): void {
   const server = servers.find((s) => s.id === id);
   if (!server) throw new Error(`No local record for runtime ${id}.`);
   server.note = note;
+  writeServers(servers);
+}
+
+export function updateServerHasShells(id: UUID, hasShells: boolean): void {
+  const servers = listStoredServers();
+  const server = servers.find((s) => s.id === id);
+  if (!server) return;
+  server.hasShells = hasShells;
   writeServers(servers);
 }
 

@@ -8,18 +8,18 @@ export type ClientMessage =
   | { type: 'stdin_reply'; value: string }
   | { type: 'interrupt' }
   | { type: 'restart' }
-  | { type: 'ping' }
   | { type: 'shutdown' }
   | { type: 'exec_attach'; execId: number; noWait?: boolean; tail?: number }
   | { type: 'exec_list' }
   | { type: 'exec_send'; execId: number; stdin?: string; interrupt?: boolean }
   | { type: 'exec_clear'; execId?: number }
-  | { type: 'shell_open'; cols: number; rows: number; shellId?: number }
+  | { type: 'shell_open'; cols: number; rows: number; shellId: number }
   | { type: 'shell_input'; shellId: number; data: string }
   | { type: 'shell_resize'; shellId: number; cols: number; rows: number }
   | { type: 'shell_detach'; shellId: number }
-  | { type: 'shell_attach'; shellId: number; cols?: number; rows?: number; noWait?: boolean; tail?: number }
-  | { type: 'shell_list' }
+  | { type: 'shell_attach'; shellId: number; noWait?: false; cols: number; rows: number }
+  | { type: 'shell_attach'; shellId: number; noWait: true; tail?: number }
+  | { type: 'shell_list'; shellId?: number }
   | { type: 'shell_send'; shellId: number; data: string }
   | {
       type: 'port_forward_create';
@@ -40,7 +40,6 @@ export type ServerMessage =
   | { type: 'exec_error'; message: string }
   | { type: 'restarted' }
   | { type: 'restart_error'; message: string }
-  | { type: 'pong' }
   | { type: 'exec_started'; execId: number }
   | {
       type: 'exec_attach_batch';
@@ -56,9 +55,15 @@ export type ServerMessage =
   | { type: 'shell_opened'; shellId: number }
   | { type: 'shell_output'; shellId: number; data: string }
   | { type: 'shell_closed'; shellId: number; reason: string }
-  | { type: 'shell_error'; message: string }
-  | { type: 'shell_attached'; shellId: number; buffered: string }
-  | { type: 'shell_attach_batch'; shellId: number; buffered: string; status: ShellStatus }
+  | { type: 'shell_notice'; message: string }
+  | { type: 'shell_error'; message: string; code?: 'id_in_use' }
+  | {
+      type: 'shell_attach_batch';
+      shellId: number;
+      buffered: string;
+      status: ShellStatus;
+      exitCode?: number;
+    }
   | { type: 'shell_list_result'; shells: ShellListEntry[] }
   | { type: 'shell_send_ack'; shellId: number }
   | {

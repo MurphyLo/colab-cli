@@ -86,7 +86,7 @@ export async function driveStatusCommand(
  * Warn (non-blocking) if a value looks like a filename/path rather than a Drive ID.
  * Drive IDs: [a-zA-Z0-9_-] only, typically 19–44 chars, minimum ~10.
  */
-function warnIfNotId(value: string, label: string): void {
+function warnIfNotId(value: string): void {
   // Allow Drive's root alias and our virtual sentinel through without complaint.
   if (value === 'root' || value === SHARED_WITH_ME_ID) return;
 
@@ -126,7 +126,7 @@ export async function driveListCommand(
 
   try {
     const parentId = folderId || 'root';
-    if (folderId) warnIfNotId(folderId, 'folder ID');
+    if (folderId) warnIfNotId(folderId);
     const result = await listFiles(token, parentId);
     // Surface the "Shared with me" entry point as a virtual folder at the
     // bottom of the My Drive root listing, so users discover it without
@@ -214,7 +214,7 @@ export async function driveInfoCommand(
     if (isJsonMode()) jsonError(msg); else console.error(msg);
     process.exit(1);
   }
-  warnIfNotId(itemId, 'item ID');
+  warnIfNotId(itemId);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Fetching item info...').start();
 
@@ -282,7 +282,7 @@ export async function driveUploadCommand(
 
   const token = await driveAuth.getAccessToken();
   const parentId = options.parent || 'root';
-  if (options.parent) warnIfNotId(options.parent, 'parent folder ID');
+  if (options.parent) warnIfNotId(options.parent);
   const spinner = createSpinner('Uploading...').start();
 
   let skippedResult: { fileName: string; reason: string; fileId: string } | undefined;
@@ -347,7 +347,7 @@ export async function driveDownloadCommand(
     console.error('Error: "shared" is a virtual folder, not a file. Run `colab drive list shared` to find file IDs.');
     process.exit(1);
   }
-  warnIfNotId(fileId, 'file ID');
+  warnIfNotId(fileId);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Fetching file info...').start();
 
@@ -434,7 +434,7 @@ export async function driveMkdirCommand(
 
   const token = await driveAuth.getAccessToken();
   const parentId = parent || 'root';
-  if (parent) warnIfNotId(parent, 'parent folder ID');
+  if (parent) warnIfNotId(parent);
   const spinner = createSpinner(`Creating folder "${name}"...`).start();
 
   try {
@@ -462,7 +462,7 @@ export async function driveDeleteCommand(
     if (isJsonMode()) jsonError(msg); else console.error(msg);
     process.exit(1);
   }
-  warnIfNotId(fileId, 'file ID');
+  warnIfNotId(fileId);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Deleting...').start();
 
@@ -531,8 +531,8 @@ export async function driveCopyCommand(
   }
 
   const toFolder = options.to || 'root';
-  warnIfNotId(itemId, 'item ID');
-  warnIfNotId(toFolder, 'folder ID');
+  warnIfNotId(itemId);
+  warnIfNotId(toFolder);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Copying...').start();
 
@@ -582,7 +582,7 @@ export async function driveRenameCommand(
     if (isJsonMode()) jsonError(msg); else console.error(msg);
     process.exit(1);
   }
-  warnIfNotId(itemId, 'item ID');
+  warnIfNotId(itemId);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Renaming...').start();
 
@@ -627,8 +627,8 @@ export async function driveMoveCommand(
     if (isJsonMode()) jsonError(msg); else console.error(msg);
     process.exit(1);
   }
-  warnIfNotId(itemId, 'item ID');
-  warnIfNotId(toFolder, 'folder ID');
+  warnIfNotId(itemId);
+  warnIfNotId(toFolder);
   const token = await driveAuth.getAccessToken();
   const spinner = createSpinner('Moving...').start();
 

@@ -166,7 +166,7 @@ colab exec clear 3    # clear a specific execution by ID
 
 - Running and input-waiting executions are preserved; only completed (`done`, `error`, `crashed`) entries are removed.
 - The kernel is serial — only one execution runs at a time.
-- For tasks that need to run alongside a long exec (diagnostics, file inspection), use `colab shell` — it runs on a separate TTY channel.
+- For tasks that need to run alongside a long exec (diagnostics, file inspection), use `colab shell` — it does not go through the kernel.
 - `--interrupt` only reaches the kernel; subprocesses spawned with `start_new_session=True` or `nohup` survive and must be cleaned up via `colab shell`.
 - When status is `auth`, any `attach` variant prints the stored OAuth URL; the daemon auto-retries credential propagation every 5s after the browser flow completes.
 
@@ -178,11 +178,11 @@ colab shell -b           # start detached, prints shell ID
 colab shell list         # list active sessions
 ```
 
-Multiple shell sessions on the same runtime run in parallel and are independent.
+Shells on the same runtime run in parallel and are independent: up to 50 per runtime, 9 of them attached at a time. They run in tmux on the runtime, so they survive network drops, sleep and daemon restarts, and an attached shell resumes by itself.
 
 ```bash
-colab shell attach 1              # replay buffered output then stream live
-colab shell attach 1 --no-wait   # snapshot buffered output and exit
+colab shell attach 1              # show recent output, then stream live
+colab shell attach 1 --no-wait   # print recent output and status, then exit
 colab shell attach 1 --tail 40   # last 40 lines
 ```
 

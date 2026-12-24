@@ -10,14 +10,14 @@ import { AuthType } from '../colab/api.js';
 import { ColabClient, ColabRequestError } from '../colab/client.js';
 import { KernelConnection, type ExecutionRecovery, type KernelOutput } from '../jupyter/kernel-connection.js';
 import { ConnectionRefresher } from '../runtime/connection-refresher.js';
-import { getStoredServer, removeStoredServer } from '../runtime/storage.js';
+import { getStoredServer, removeStoredServer, updateServerHasShells } from '../runtime/storage.js';
 import { formatRuntimeReleasedMessage } from '../runtime/release-detection.js';
 import { COLAB_API_DOMAIN, COLAB_GAPI_DOMAIN, COLAB_PUBLIC_API_DOMAIN, CONFIG_DIR } from '../config.js';
-import type { ClientMessage, ServerMessage, ShellStatus } from './protocol.js';
+import type { ClientMessage, ServerMessage } from './protocol.js';
 import { encode } from './protocol.js';
 import { ExecutionStore } from './execution-store.js';
-import { TerminalConnection } from '../terminal/terminal-connection.js';
-import { TerminalBuffer } from '../terminal/terminal-buffer.js';
+import { ShellError, ShellManager } from '../terminal/shell-manager.js';
+import { SshConnection } from '../terminal/ssh-connection.js';
 import { ForwardSession } from '../port-forward/session.js';
 import { getTlsCredentials } from '../port-forward/tls.js';
 
@@ -100,35 +100,7 @@ interface ActiveExecution {
   pendingAuthInterruptResolve?: () => void;
 }
 
-interface ActiveShell {
-  shellId: number;
-  tmuxSession: string;
-  connection: TerminalConnection;
-  buffer: TerminalBuffer;
-  attachedSocket?: net.Socket;
-  startedAt: Date;
-  status: ShellStatus;
-  /** Remote tmux terminal dimensions — last value we sent via sendResize,
-   * used by snapshot rendering to emulate the screen accurately. */
-  cols: number;
-  rows: number;
-}
-
-const DEFAULT_SHELL_COLS = 80;
-const DEFAULT_SHELL_ROWS = 24;
-
-const MAX_CONCURRENT_SHELLS = 10;
 const MAX_CONCURRENT_PORT_FORWARDS = 20;
-
-/**
- * Colab's `/colab/tty` endpoint auto-attaches every new WebSocket to a fixed
- * server-side tmux session (default `0`) with `attach -d`, which kicks off any
- * prior client. To let multiple shells coexist, each shell is relocated into
- * its own tmux session right after the WebSocket opens — see the `shell_open`
- * handler below.
- */
-const TMUX_SESSION_PREFIX = 'cli-';
-const SHELL_BOOTSTRAP_SETTLE_MS = 400;
 
 const AUTH_POLL_INTERVAL_MS = 5_000;
 const AUTH_POLL_TIMEOUT_MS = 120_000;
@@ -186,10 +158,6 @@ async function main() {
   if (recovering) {
     execState.activeExecution = { execId: recovering.id, pendingAuthRequests: new Map() };
   }
-  const shellState: {
-    shells: Map<number, ActiveShell>;
-    nextShellId: number;
-  } = { shells: new Map(), nextShellId: 1 };
   const forwardState: {
     sessions: Map<number, ForwardSession>;
     nextId: number;
@@ -224,26 +192,10 @@ async function main() {
         }
         execState.activeExecution = undefined;
       }
-
-      for (const shell of shellState.shells.values()) {
-        shell.status = 'closed';
-        if (shell.attachedSocket && !shell.attachedSocket.destroyed) {
-          shell.attachedSocket.end(
-            encode({
-              type: 'shell_closed',
-              shellId: shell.shellId,
-              reason: runtimeReleasedMessage,
-            }),
-          );
-        }
-      }
     }
 
     console.log('Shutting down daemon');
-    for (const shell of shellState.shells.values()) {
-      shell.connection.close();
-    }
-    shellState.shells.clear();
+    shells.close(runtimeReleasedMessage ?? 'the daemon stopped');
     for (const session of forwardState.sessions.values()) {
       session.close().catch(() => {});
     }
@@ -273,6 +225,12 @@ async function main() {
     server.tokenExpiry,
     handleRuntimeReleased,
   );
+
+  // Connects when a shell is first used, not before.
+  const shells = new ShellManager(server.hasShells ?? false, (hasShells) =>
+    updateServerHasShells(server.id, hasShells),
+  );
+  shells.use(new SshConnection(() => refresher.proxyUrl, () => refresher.token, shells));
 
   const propagateCredentialsOrThrow = async (authType: AuthType): Promise<void> => {
     const result = await colabClient.propagateCredentials(server.endpoint, {
@@ -497,8 +455,7 @@ async function main() {
       execState,
       store,
       runExecution,
-      shellState,
-      refresher,
+      shells,
       forwardState,
       colabClient,
       server.endpoint,
@@ -524,11 +481,7 @@ function handleClient(
   },
   store: ExecutionStore,
   runExecution: (execId: number, code: string) => Promise<void>,
-  shellState: {
-    shells: Map<number, ActiveShell>;
-    nextShellId: number;
-  },
-  refresher: ConnectionRefresher,
+  shells: ShellManager,
   forwardState: {
     sessions: Map<number, ForwardSession>;
     nextId: number;
@@ -538,6 +491,23 @@ function handleClient(
 ) {
   const send = (msg: ServerMessage) => {
     if (!socket.destroyed) socket.write(encode(msg));
+  };
+
+  const shellNotice = (message: string) => send({ type: 'shell_notice', message });
+  const shellViewer = {
+    shellId: 0,
+    output(data: string) { send({ type: 'shell_output', shellId: this.shellId, data }); },
+    notice: shellNotice,
+    closed(reason: string) { send({ type: 'shell_closed', shellId: this.shellId, reason }); },
+  };
+  const shellRequest = async (request: () => Promise<void>): Promise<void> => {
+    try {
+      await request();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const code = err instanceof ShellError ? err.code : undefined;
+      send({ type: 'shell_error', message, ...(code ? { code } : {}) });
+    }
   };
 
   const deliverStdin = async (active: ActiveExecution, value: string) => {
@@ -759,10 +729,6 @@ function handleClient(
           });
         }
         break;
-      case 'ping':
-        send({ type: 'pong' });
-        break;
-
       case 'shutdown':
         socket.end();
         process.kill(process.pid, 'SIGTERM');
@@ -770,222 +736,55 @@ function handleClient(
 
       // ── Shell session handlers ──
 
-      case 'shell_open': {
-        if (shellState.shells.size >= MAX_CONCURRENT_SHELLS) {
-          send({ type: 'shell_error', message: `Maximum concurrent shell sessions (${MAX_CONCURRENT_SHELLS}) reached` });
-          return;
-        }
+      case 'shell_open':
+        await shellRequest(async () => {
+          await shells.open(msg.shellId, msg.cols, msg.rows, shellNotice);
+          send({ type: 'shell_opened', shellId: msg.shellId });
+        });
+        break;
 
-        const shellId = msg.shellId ?? shellState.nextShellId++;
-        if (shellState.shells.has(shellId)) {
-          send({ type: 'shell_error', message: `Shell ID ${shellId} already in use` });
-          return;
-        }
-        if (shellId >= shellState.nextShellId) {
-          shellState.nextShellId = shellId + 1;
-        }
-        const tmuxSession = `${TMUX_SESSION_PREFIX}${shellId}`;
-        const buffer = new TerminalBuffer(undefined, msg.cols || DEFAULT_SHELL_COLS, msg.rows || DEFAULT_SHELL_ROWS);
-
-        const connection = new TerminalConnection(
-          () => refresher.proxyUrl,
-          () => refresher.token,
-          {
-            onData: (data) => {
-              const shell = shellState.shells.get(shellId);
-              if (!shell) return;
-              shell.buffer.append(data);
-              if (shell.attachedSocket && !shell.attachedSocket.destroyed) {
-                shell.attachedSocket.write(encode({ type: 'shell_output', shellId, data }));
-              }
-            },
-            onOpen: () => {
-              console.log(`Shell ${shellId} connected (tmux session ${tmuxSession})`);
-            },
-            onClose: (code, reason) => {
-              // onClose only fires after all reconnect attempts are exhausted
-              const shell = shellState.shells.get(shellId);
-              if (!shell) return;
-              shell.status = 'closed';
-              if (shell.attachedSocket && !shell.attachedSocket.destroyed) {
-                shell.attachedSocket.write(encode({ type: 'shell_closed', shellId, reason: reason || 'connection closed' }));
-              }
-              console.log(`Shell ${shellId} closed: code=${code} reason=${reason || '(none)'}`);
-              setTimeout(() => {
-                shellState.shells.get(shellId)?.buffer.dispose();
-                shellState.shells.delete(shellId);
-              }, 5 * 60 * 1000);
-            },
-            onError: (err) => {
-              // Errors during reconnect are handled internally; this fires
-              // for non-recoverable errors only (e.g. initial connect failure).
-              const shell = shellState.shells.get(shellId);
-              if (!shell) return;
-              if (shell.connection.isReconnecting) return; // suppress during reconnect
-              shell.status = 'closed';
-              if (shell.attachedSocket && !shell.attachedSocket.destroyed) {
-                shell.attachedSocket.write(encode({ type: 'shell_closed', shellId, reason: err.message }));
-              }
-              console.error(`Shell ${shellId} error:`, err.message);
-              setTimeout(() => {
-                shellState.shells.get(shellId)?.buffer.dispose();
-                shellState.shells.delete(shellId);
-              }, 5 * 60 * 1000);
-            },
-            onReconnecting: (attempt) => {
-              console.log(`Shell ${shellId} reconnecting (attempt ${attempt})...`);
-            },
-            onReconnected: async (sendInput) => {
-              const shell = shellState.shells.get(shellId);
-              if (!shell) return;
-              console.log(`Shell ${shellId} reconnected, re-attaching tmux session ${tmuxSession}`);
-              // Re-switch to the shell's own tmux session. The tmux session
-              // survived the WS disconnect, so all state is preserved.
-              await sendInput(`tmux switch-client -t ${tmuxSession}\n`);
-            },
-          },
-        );
-
-        const shell: ActiveShell = {
-          shellId,
-          tmuxSession,
-          connection,
-          buffer,
-          startedAt: new Date(),
-          status: 'running',
-          cols: msg.cols || DEFAULT_SHELL_COLS,
-          rows: msg.rows || DEFAULT_SHELL_ROWS,
-        };
-        shellState.shells.set(shellId, shell);
-
-        try {
-          await connection.connect();
-
-          // Relocate this shell into its own tmux session so concurrent shells
-          // on the same runtime don't kick each other off the shared `/colab/tty`
-          // session. `kill-session` guards against a stale session left behind
-          // by a previous daemon instance (nextShellId resets on daemon restart).
-          await connection.send(
-            `tmux kill-session -t ${tmuxSession} 2>/dev/null; ` +
-            `tmux new-session -d -s ${tmuxSession}; ` +
-            `tmux set-option -t ${tmuxSession} status off; ` +
-            `tmux switch-client -t ${tmuxSession}\n`,
-          );
-          // Wait for the bootstrap to settle, then drop redraw noise from the
-          // replay buffer. No client is attached yet (shell_opened is sent
-          // below), so this doesn't affect any viewer.
-          await new Promise((r) => setTimeout(r, SHELL_BOOTSTRAP_SETTLE_MS));
-          buffer.clear();
-
-          // Send initial resize if dimensions provided
-          if (msg.cols && msg.rows) {
-            connection.sendResize(msg.cols, msg.rows);
+      case 'shell_attach':
+        await shellRequest(async () => {
+          if (msg.noWait) {
+            const snapshot = await shells.snapshot(msg.shellId, msg.tail, shellNotice);
+            send({ type: 'shell_attach_batch', shellId: msg.shellId, ...snapshot });
+          } else {
+            shellViewer.shellId = msg.shellId;
+            await shells.attach(msg.shellId, msg.cols, msg.rows, shellViewer);
           }
-          send({ type: 'shell_opened', shellId });
-        } catch (err) {
-          buffer.dispose();
-          shellState.shells.delete(shellId);
-          connection.close();
-          send({
-            type: 'shell_error',
-            message: `Failed to open shell: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        }
+        });
         break;
-      }
 
-      case 'shell_input': {
-        const shell = shellState.shells.get(msg.shellId);
-        if (!shell || shell.status === 'closed') {
-          send({ type: 'shell_error', message: `Shell ${msg.shellId} not found or closed` });
-          return;
-        }
-        try { await shell.connection.send(msg.data); } catch (err) {
-          send({ type: 'shell_error', message: String(err) });
-          return;
-        }
+      case 'shell_input':
+        shells.input(msg.shellId, shellViewer, msg.data);
         break;
-      }
 
-      case 'shell_resize': {
-        const shell = shellState.shells.get(msg.shellId);
-        if (!shell || shell.status === 'closed') return;
-        shell.connection.sendResize(msg.cols, msg.rows);
-        shell.buffer.resize(msg.cols, msg.rows);
-        shell.cols = msg.cols;
-        shell.rows = msg.rows;
+      case 'shell_resize':
+        shells.resize(msg.shellId, shellViewer, msg.cols, msg.rows);
         break;
-      }
 
-      case 'shell_detach': {
-        const shell = shellState.shells.get(msg.shellId);
-        if (shell && shell.attachedSocket === socket) {
-          shell.attachedSocket = undefined;
-        }
+      case 'shell_detach':
+        shells.detach(shellViewer);
         break;
-      }
 
-      case 'shell_attach': {
-        const shell = shellState.shells.get(msg.shellId);
-        if (!shell) {
-          send({ type: 'shell_error', message: `Shell ${msg.shellId} not found` });
-          return;
-        }
-
-        if (msg.noWait) {
-          // Snapshot mode: render the buffered output through a virtual screen
-          // so cursor-positioning redraws (tmux forwarding, rich.progress
-          // panels) collapse to the final visible text. `tail` counts lines.
-          const buffered = shell.buffer.getSnapshot(shell.cols, shell.rows, msg.tail);
-          send({ type: 'shell_attach_batch', shellId: msg.shellId, buffered, status: shell.status });
-        } else {
-          // Streaming mode: attach socket for live output
-          // Detach previous client if any
-          if (shell.attachedSocket && shell.attachedSocket !== socket && !shell.attachedSocket.destroyed) {
-            shell.attachedSocket.write(encode({ type: 'shell_closed', shellId: msg.shellId, reason: 'detached by another client' }));
+      case 'shell_list':
+        await shellRequest(async () => {
+          let entries;
+          if (msg.shellId === undefined) entries = await shells.list(shellNotice);
+          else {
+            const entry = await shells.find(msg.shellId, shellNotice);
+            entries = entry ? [entry] : [];
           }
-          shell.attachedSocket = socket;
-          const buffered = shell.buffer.getContents();
-          send({ type: 'shell_attached', shellId: msg.shellId, buffered });
-          // Send resize to remote terminal if dimensions provided
-          if (msg.cols && msg.rows && shell.status === 'running') {
-            shell.connection.sendResize(msg.cols, msg.rows);
-            shell.buffer.resize(msg.cols, msg.rows);
-            shell.cols = msg.cols;
-            shell.rows = msg.rows;
-          }
-          // If shell already closed, notify immediately
-          if (shell.status === 'closed') {
-            send({ type: 'shell_closed', shellId: msg.shellId, reason: 'session ended before attach' });
-          }
-        }
+          send({ type: 'shell_list_result', shells: entries });
+        });
         break;
-      }
 
-      case 'shell_list': {
-        const shells = Array.from(shellState.shells.values()).map((s) => ({
-          shellId: s.shellId,
-          status: s.status === 'running' && s.connection.isReconnecting ? 'reconnecting' as const : s.status,
-          startedAt: s.startedAt.toISOString(),
-          attached: s.attachedSocket !== undefined && !s.attachedSocket.destroyed,
-        }));
-        send({ type: 'shell_list_result', shells });
+      case 'shell_send':
+        await shellRequest(async () => {
+          await shells.send(msg.shellId, msg.data, shellNotice);
+          send({ type: 'shell_send_ack', shellId: msg.shellId });
+        });
         break;
-      }
-
-      case 'shell_send': {
-        const shell = shellState.shells.get(msg.shellId);
-        if (!shell || shell.status === 'closed') {
-          send({ type: 'shell_error', message: `Shell ${msg.shellId} not found or closed` });
-          return;
-        }
-        try { await shell.connection.send(msg.data); } catch (err) {
-          send({ type: 'shell_error', message: String(err) });
-          return;
-        }
-        send({ type: 'shell_send_ack', shellId: msg.shellId });
-        break;
-      }
 
       // ── Port-forward handlers ──
 
@@ -1087,12 +886,7 @@ function handleClient(
       // Detach the socket but keep the execution running in the daemon.
       active.attachedSocket = undefined;
     }
-    // Detach this socket from any shell sessions (shells keep running)
-    for (const shell of shellState.shells.values()) {
-      if (shell.attachedSocket === socket) {
-        shell.attachedSocket = undefined;
-      }
-    }
+    shells.detach(shellViewer);
     rl.close();
   });
 }

@@ -20,10 +20,10 @@
 ## 1. 创建 Runtime
 
 ```bash
-colab runtime create --accelerator L4 --shape high-ram
+colab runtime create --accelerator L4
 ```
 
-L4 仅支持 `High-RAM`，应显式使用 `--shape high-ram`，不要传 `--shape standard`。
+L4 只有一种规格，不需要传 `--shape`。
 
 ## 2. 安装 Python 依赖
 

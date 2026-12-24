@@ -46,7 +46,7 @@ When reproducing a project, running an unvalidated script, or otherwise executin
 ## Runtime Semantics
 
 - Runtime accelerators use Colab UI names such as `CPU`, `T4`, `A100`, `L4`, `G4`, `H100`, `v6e-1`, and `v5e-1`.
-- Shapes use `standard` or `high-ram`. Some accelerators are high-RAM-only; if unsure, omit `--shape` or check `colab runtime available`.
+- Shapes are `standard` (default) or `high-ram`. Only CPU, T4 and A100 offer `high-ram`; for G4, H100, L4 and TPUs omit `--shape`. `colab runtime available` lists the shapes.
 - Kernel types: `python3` (default), `r`, `julia`. Use `--kernel` with `create` to select a non-default kernel.
 - For runtime hardware specifications and CU/hr rates, read [references/runtime-specs-and-rates.md](references/runtime-specs-and-rates.md).
 
@@ -91,7 +91,7 @@ colab runtime versions
 colab runtime create --accelerator CPU
 colab runtime create --accelerator T4 --shape standard
 colab runtime create --accelerator T4 --runtime-version 2025.10
-colab runtime create --accelerator L4 --shape high-ram
+colab runtime create --accelerator L4
 colab runtime create --accelerator T4 --kernel r
 colab runtime create --accelerator T4 --note "colqwen3 embedding for repo foo"
 colab runtime list

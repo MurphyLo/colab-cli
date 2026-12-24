@@ -4,8 +4,6 @@ import {
   Variant,
   Shape,
   variantToMachineType,
-  shapeToMachineShape,
-  isHighMemOnlyAccelerator,
 } from '../colab/api.js';
 import { ColabClient } from '../colab/client.js';
 import { log } from '../logging/index.js';
@@ -90,11 +88,10 @@ export class RuntimeManager {
       options.variant,
       options.accelerator,
     );
-    const shape = this.resolveShape(options.variant, accelerator, options.shape);
     const runtime = await this.colabClient.createRuntime({
       variant: options.variant,
       accelerator,
-      shape,
+      shape: options.shape,
       version: options.version,
     });
 
@@ -236,28 +233,6 @@ export class RuntimeManager {
       `Auto-selected ${variantToMachineType(variant)} accelerator: ${model}`,
     );
     return model;
-  }
-
-  private resolveShape(
-    variant: Variant,
-    accelerator: string | undefined,
-    requestedShape: Shape | undefined,
-  ): Shape | undefined {
-    if (variant === Variant.DEFAULT || !accelerator) {
-      return requestedShape ?? Shape.STANDARD;
-    }
-
-    if (!isHighMemOnlyAccelerator(accelerator)) {
-      return requestedShape ?? Shape.STANDARD;
-    }
-
-    if (requestedShape === Shape.STANDARD) {
-      throw new Error(
-        `${variantToMachineType(variant)} ${accelerator} only supports ${shapeToMachineShape(Shape.HIGHMEM)} in CLI semantics. Use --shape high-ram or omit --shape.`,
-      );
-    }
-
-    return Shape.HIGHMEM;
   }
 }
 

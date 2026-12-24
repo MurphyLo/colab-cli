@@ -81,7 +81,7 @@ Create a runtime by accelerator and shape:
 ```bash
 colab runtime create --accelerator CPU
 colab runtime create --accelerator T4 --shape standard
-colab runtime create --accelerator v6e-1 --shape high-ram
+colab runtime create --accelerator v6e-1
 colab runtime create --accelerator T4 --runtime-version 2025.10   # pin to specific version
 colab runtime create --accelerator T4 --kernel r                  # R kernel
 colab runtime create --accelerator T4 --note "colqwen3 embedding"  # say what it is for

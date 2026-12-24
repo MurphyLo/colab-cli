@@ -315,16 +315,3 @@ export function shapeToMachineShape(shape: Shape): string {
     default: return 'Standard';
   }
 }
-
-const HIGHMEM_ONLY_ACCELERATORS = new Set([
-  'H100',
-  'G4',
-  'L4',
-  'V28',
-  'V5E1',
-  'V6E1',
-]);
-
-export function isHighMemOnlyAccelerator(accelerator?: string): boolean {
-  return accelerator !== undefined && HIGHMEM_ONLY_ACCELERATORS.has(accelerator);
-}

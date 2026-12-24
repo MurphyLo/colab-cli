@@ -20,7 +20,7 @@ disable-model-invocation: true
 
 | 项 | 值 |
 |---|---|
-| 硬件 | Colab **G4 High-RAM**（RTX PRO 6000 Blackwell 96GB） |
+| 硬件 | Colab **G4**（RTX PRO 6000 Blackwell 96GB） |
 | 引擎 | SGLang `0.5.23.dev252+eagle.4`（eagle-hq 构建）+ `eagle-harness` 0.1.0，py3.12 venv，torch 2.14 cu130 |
 | 投机解码 | EAGLE-4，draft 为 `EAGLE-Corp/Qwen3.8-27B-EAGLE4`（BF16，6.2 GB），每轮树形按实测成本自动选择 |
 | 精度 | BF16 权重、bf16 KV cache、fp32 GDN 状态（全程原始精度，不用量化版） |
@@ -52,7 +52,7 @@ lsof -iTCP:30000 -sTCP:LISTEN   # 本地 30000 端口被别的程序占用时，
 ### 1. 创建 G4 runtime
 
 ```bash
-E=$(colab --json runtime create --accelerator G4 --shape high-ram | jq -r '.endpoint'); echo $E
+E=$(colab --json runtime create --accelerator G4 | jq -r '.endpoint'); echo $E
 colab exec --endpoint $E "import subprocess;print(subprocess.run('nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv', shell=True, capture_output=True, text=True).stdout)"
 ```
 

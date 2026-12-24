@@ -26,7 +26,9 @@ Network changes do not restart the remote runtime or resubmit Python code.
   isolated CPU runtime; it is not a guarantee for every Colab runtime.
 - Shells are tmux sessions on the runtime, so they keep running and keep their
   output while the connection is down, and a new daemon finds them again. Once
-  reconnected, attached shells are attached again and tmux redraws the screen.
+  reconnected, attached shells are attached again and tmux redraws the current screen.
+  Output that scrolled off it meanwhile is not replayed into the open window;
+  read it with `shell attach <id> --tail <n>`.
   `shell list` reports `reconnecting`. Keys typed during a disconnect are
   dropped, not queued or replayed. `shell send` is acknowledged after the input
   was written to the remote terminal; if the connection drops while sending, it

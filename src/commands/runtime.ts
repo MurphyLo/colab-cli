@@ -4,7 +4,6 @@ import {
   Shape,
   variantToMachineType,
   shapeToMachineShape,
-  isHighMemOnlyAccelerator,
 } from '../colab/api.js';
 import type { Resources } from '../colab/api.js';
 import { RuntimeManager } from '../runtime/runtime-manager.js';
@@ -145,7 +144,7 @@ export async function listRuntimesCommand(
         runtimes: assignments.map((a, i) => ({
           type: variantToMachineType(a.variant),
           accelerator: a.accelerator && a.accelerator !== 'NONE' ? a.accelerator : undefined,
-          shape: shapeToMachineShape(isHighMemOnlyAccelerator(a.accelerator) ? Shape.HIGHMEM : a.machineShape),
+          shape: shapeToMachineShape(a.machineShape),
           endpoint: a.endpoint,
           createdAt: createdAts[i]?.toISOString(),
           note: runtimeManager.getServerByEndpoint(a.endpoint)?.note,
@@ -162,9 +161,7 @@ export async function listRuntimesCommand(
     console.log(chalk.bold('\nActive Runtimes:'));
     for (const [i, a] of assignments.entries()) {
       const type = variantToMachineType(a.variant);
-      const displayShape =
-        isHighMemOnlyAccelerator(a.accelerator) ? Shape.HIGHMEM : a.machineShape;
-      const shape = shapeToMachineShape(displayShape);
+      const shape = shapeToMachineShape(a.machineShape);
       const accel =
         a.accelerator && a.accelerator !== 'NONE'
           ? ` ${a.accelerator}`
@@ -227,8 +224,7 @@ export async function listAvailableRuntimesCommand(
         accelerator: isCpu ? undefined : key.accelerator,
         shapes: [],
       };
-      // The API calls the only shape of these accelerators standard.
-      option.shapes.push(isHighMemOnlyAccelerator(key.accelerator) ? Shape.HIGHMEM : key.shape);
+      option.shapes.push(key.shape);
       option.shapes.sort((a, b) => a - b);
       available.set(id, option);
     }

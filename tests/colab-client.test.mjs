@@ -70,6 +70,16 @@ test('createRuntime waits through unfinished answers and dropped connections', a
   for (const wait of waits) assert.equal(wait.path, '/v1/operations/1:wait');
 });
 
+test('createRuntime asks for the standard shape unless told otherwise', async (t) => {
+  const { client, requests } = await api(t, () => [200, { name: 'operations/1', done: true, response: RUNTIME }]);
+  for (const accelerator of ['G4', 'H100', 'L4']) {
+    await client.createRuntime({ variant: 'GPU', accelerator });
+    assert.deepEqual(requests.at(-1).body.runtimeSpec, {
+      variant: 'VARIANT_GPU', accelerator, shape: 'SHAPE_STANDARD',
+    });
+  }
+});
+
 test('createRuntime maps refusals to specific errors', async (t) => {
   let answer;
   const { client, requests } = await api(t, () => [200, answer]);

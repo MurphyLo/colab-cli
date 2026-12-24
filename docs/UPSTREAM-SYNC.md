@@ -112,7 +112,6 @@ colab-cli 的 `RuntimeManager.destroy()` 目前直接删除 runtime，不做会�
 - **以 `endpoint` 而非 runtime ID 识别 VM**，ID 不落盘。网页创建的 runtime 的 ID 是 notebook 哈希，回收后重连会以同一 ID 指向新 VM，按旧 ID 删除会误删。`servers.json` 格式因此不变
 - **等待创建时分段轮询**（每次 30s，上限 200s，断线与 5xx 重试），上游是单次 200s
 - **保留 `v1/runtime-proxy-token`** 用于端口转发：公共 API 没有端口参数
-- 保留 `isHighMemOnlyAccelerator`：公共 API 把 H100、L4 等的唯一规格标为 `SHAPE_STANDARD`
 
 验证：用真实账号创建 CPU（含 High-RAM + 指定版本）、exec、resources、端口令牌、凭据传播 dry run、销毁、绕过 CLI 删除后的释放检测。**未验证**：GPU/TPU 创建、配额/并发上限/加速器缺货的真实报错（仅单元测试）、完成授权后的凭据传播。
 
@@ -125,11 +124,17 @@ colab-cli 的 `RuntimeManager.destroy()` 目前直接删除 runtime，不做会�
 
 - `auth/loopback-server.ts`：处理函数抛错时返回 400，不再以未捕获异常中断登录
 
+### 2026-12-25 机型与公共 API 一致
+
+- 删除 `isHighMemOnlyAccelerator`。公共 API 把 G4、H100、L4、TPU v5e-1 / v6e-1 的唯一规格标为 `SHAPE_STANDARD`；此前 CLI 把它们当作 High-RAM，迁移后创建时仍发送 `SHAPE_HIGHMEM`，与 API 提供的规格不符
+- 行为变化：这些加速器显示为 Standard，创建时应省略 `--shape` 或传 `standard`。规格依据 `GET v1beta/runtimespecs` 的实际返回。G4 以 `SHAPE_STANDARD` 创建成功；H100、L4、TPU 未实际创建
+
 ### 2026-12-24 `shell` 不再沿用上游的 `/colab/tty`
 
 - 改为 SSH（`/colab/ssh`）加远端 tmux，`terminal/terminal-connection.ts`、`terminal/terminal-buffer.ts` 已删除。原因与设计见 [DEVELOPMENT.md](DEVELOPMENT.md) §4.10
 - 上游 `src/colab/terminal/` 的后续变更不再需要同步
 - 依赖：新增 `ssh2`，移除 `@xterm/headless`
+- 同时清理无引用代码。其中 `KernelSchema` / `Kernel` 在 2026-07-28 曾为便于比对而保留，上游仍有（`src/colab/client/v1/api.ts`），比对时忽略这项差异
 - 已在 CPU runtime 上验证：并行打开、输入、退出码、attach、杀掉 daemon 后找回、断线与休眠后恢复。**未验证**：旧版本镜像、GPU/TPU runtime、其他订阅等级的 SSH 连接数
 
 ### 2026-12-24 其他

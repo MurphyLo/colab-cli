@@ -39,7 +39,8 @@ colab-cli/
 │   ├── colab/                       # Colab REST API 层
 │   │   ├── api.ts                   # Zod schema + 类型定义
 │   │   ├── client.ts                # ColabClient：运行时创建/查询/删除、端口令牌、凭据传播、用量
-│   │   └── headers.ts               # HTTP header 常量
+│   │   ├── headers.ts               # HTTP header 常量
+│   │   └── runtime-versions.ts      # 各 runtime 版本的环境信息
 │   │
 │   ├── auth/                        # OAuth2 认证
 │   │   ├── auth-manager.ts          # 令牌管理（刷新、存储、登录/登出）
@@ -54,7 +55,8 @@ colab-cli/
 │   │   ├── client/
 │   │   │   ├── generated/           # OpenAPI 生成的 Jupyter REST client（复制自 colab-vscode）
 │   │   │   └── index.ts             # ProxiedJupyterClient 封装
-│   │   └── kernel-connection.ts     # WebSocket 内核连接 + Jupyter 线协议
+│   │   ├── kernel-connection.ts     # WebSocket 内核连接 + Jupyter 线协议
+│   │   └── kernel-journal.ts        # 远端输出日志，断线后补齐 exec 输出
 │   │
 │   ├── terminal/                    # 交互式终端（shell）
 │   │   ├── ssh-connection.ts        # 到 runtime 的唯一一条 SSH 连接（/colab/ssh，自动重连）
@@ -63,7 +65,19 @@ colab-cli/
 │   ├── runtime/
 │   │   ├── runtime-manager.ts       # 生命周期管理（create/destroy/list + 守护进程调度）
 │   │   ├── connection-refresher.ts  # 过期前 5 分钟刷新代理令牌（由守护进程运行）
+│   │   ├── release-detection.ts     # 判断 runtime 是否已被后端回收（404）
 │   │   └── storage.ts               # 文件存储 (~/.config/colab-cli/servers.json)
+│   │
+│   ├── port-forward/                # 端口转发（见 §4.11）
+│   │   ├── forwarder.ts             # 反向代理
+│   │   ├── session.ts               # 单个转发的生命周期
+│   │   ├── tls.ts                   # 本地 HTTPS 证书
+│   │   └── token-refresher.ts       # 端口令牌刷新
+│   │
+│   ├── kaggle/                      # Kaggle 模式（设置 COLAB_KAGGLE_URL 时启用）
+│   │   ├── cli.ts                   # 支持的命令子集
+│   │   ├── session.ts               # Kaggle 会话的 Jupyter server
+│   │   └── url.ts                   # 解析 Kaggle Jupyter Server URL
 │   │
 │   ├── transfer/                    # 文件传输引擎
 │   │   ├── common.ts               # 共享：ConnectionProvider、常量、runPool、路径工具
@@ -85,7 +99,9 @@ colab-cli/
 │   │   ├── shell.ts                 # 交互式终端：open / attach / list / send
 │   │   ├── fs.ts                    # 文件系统操作：upload / download
 │   │   ├── drive.ts                 # Drive 操作：login / logout / status / list / upload / download / mkdir / delete / move
-│   │   └── drive-mount.ts           # Drive 挂载操作：login / logout / mount / status
+│   │   ├── drive-mount.ts           # Drive 挂载操作：login / logout / mount / status
+│   │   ├── port-forward.ts          # 端口转发：create / list / close
+│   │   └── usage.ts                 # 用量查询
 │   │
 │   ├── output/
 │   │   ├── json-output.ts           # --json 模式：全局状态、SilentSpinner、jsonResult()
@@ -93,7 +109,8 @@ colab-cli/
 │   │
 │   ├── utils/
 │   │   ├── uuid.ts                  # UUID 校验 + web-safe base64 转换
-│   │   └── proxy.ts                 # WebSocket 代理支持 (https-proxy-agent)
+│   │   ├── proxy.ts                 # WebSocket 代理支持 (https-proxy-agent)
+│   │   └── websocket-health.ts      # WebSocket 保活检测、重连间隔
 │   │
 │   └── logging/
 │       └── index.ts                 # console logger，--verbose 控制
@@ -415,7 +432,7 @@ runtime-manager.ts: create()
 
 **ID 与 endpoint**：公共 API 用 `runtimes/{id}` 寻址，但网页创建的 runtime 的 ID 是 notebook 哈希，VM 被回收后重连会以同一 ID 指向新的 VM。因此本地记录只存 `endpoint`，删除等操作每次先列出、按 endpoint 匹配，再取 ID。
 
-**High-RAM 专属加速器**（H100、L4 等）：公共 API 把它们唯一的规格标为 `SHAPE_STANDARD`，CLI 按 Colab UI 显示为 High-RAM（`isHighMemOnlyAccelerator`）。
+**机型**：CLI 与公共 API 一致，`SHAPE_STANDARD` 对应 `standard`，`SHAPE_HIGHMEM` 对应 `high-ram`，省略 `--shape` 时用 `standard`。G4、H100、L4、TPU v5e-1 / v6e-1 在 API 中只有 `SHAPE_STANDARD`，因此不要传 `--shape high-ram`。
 
 **Outcome 处理**：
 - `QUOTA_DENIED_REQUESTED_VARIANTS` / `QUOTA_EXCEEDED_USAGE_TIME` → `InsufficientQuotaError`
@@ -816,7 +833,7 @@ colab shell attach 1       Daemon                      Colab Runtime
 
 - `colab shell` 等于先 `shell_open` 再 `shell_attach`；`colab shell -b` 只做前一步。
 - 每个 shell 同时只有一个 attach。新的会顶掉旧的，旧客户端收到 `shell_closed(reason="detached by another client")`。
-- 连接断开时客户端收到 `shell_notice`，恢复后自动重新 attach，由 tmux 重画屏幕。断线期间的键盘输入被丢弃，不排队也不重放。
+- 连接断开时客户端收到 `shell_notice`，恢复后自动重新 attach，由 tmux 重画当前屏幕。断线期间滚出屏幕的输出不会自动补到窗口里，但仍在 tmux 历史中，可用 `shell attach <id> --tail <n>` 查看。断线期间的键盘输入被丢弃，不排队也不重放。
 
 #### 4.10.4 数据流：Agent 非阻塞模式
 
@@ -1304,7 +1321,7 @@ npm run dev          # watch 模式编译
 
 ./dist/index.js --help         # 运行
 ./dist/index.js auth login     # 登录
-./dist/index.js runtime create --accelerator H100 --shape high-ram
+./dist/index.js runtime create --accelerator H100
 ./dist/index.js exec "import torch; print(torch.cuda.is_available())"
 ./dist/index.js exec -f script.py          # 执行文件
 ```

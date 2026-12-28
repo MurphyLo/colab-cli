@@ -1,12 +1,30 @@
 {
   "name": "colab-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "description": "Command-line tool for Google Colab: create GPU/TPU runtimes, run Python, open shells and transfer files",
+  "keywords": [
+    "colab",
+    "google-colab",
+    "cli",
+    "gpu",
+    "tpu",
+    "jupyter",
+    "google-drive",
+    "kaggle",
+    "ai-agents"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MurphyLo/colab-cli.git"
+  },
   "type": "module",
   "bin": {
-    "colab": "./dist/index.js"
+    "colab": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "tsc",
@@ -41,6 +59,6 @@
     "typescript": "^5.4.0"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.21.0 || >=24.5.0"
   }
 }

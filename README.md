@@ -16,13 +16,21 @@ This tool supports:
 
 ## Requirements
 
-- Node.js 22+
+- Node.js 22.21+ or 24.5+
 - A Google account with Colab access
 - Network access to: `google.com`, `googleapis.com`, `googleusercontent.com`, `colab.dev`
 
 ## Install
 
 ```bash
+npm install -g colab-cli
+```
+
+### From source
+
+```bash
+git clone https://github.com/MurphyLo/colab-cli.git
+cd colab-cli
 npm install
 npm run build
 npm link
@@ -358,3 +366,7 @@ Command failures emit `{"error":"..."}` with a non-zero exit code.
 
 - `runtime destroy` removes both the live assignment and the locally stored record, and gracefully shuts down the associated daemon.
 - If Colab returns `412` or `503` during runtime creation, that is usually a backend-side quota or capacity issue rather than a local transport failure.
+
+## License
+
+[MIT](LICENSE). Code adapted from other projects stays under their licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

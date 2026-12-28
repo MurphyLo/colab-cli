@@ -1,5 +1,6 @@
 #!/usr/bin/env -S node --use-env-proxy --disable-warning=UNDICI-EHPA
 
+import { readFileSync } from 'node:fs';
 import { Command, Option } from 'commander';
 import {
   COLAB_API_DOMAIN,
@@ -70,12 +71,14 @@ import {
   driveMountStatusCommand,
 } from './commands/drive-mount.js';
 
+const VERSION: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 const program = new Command();
 
 program
   .name('colab')
   .description('interact with Google Colab GPU runtimes from the terminal')
-  .version('0.1.0')
+  .version(VERSION)
   .allowExcessArguments(false)
   .option('--verbose', 'enable verbose logging')
   .option('--json', 'output results as JSON to stdout (for scripting)')

@@ -794,7 +794,7 @@ fs.ts: fsDownloadCommand()
 |---|---|---|
 | 每个 runtime 的 SSH 连接数 | 1（超出返回 429 `already-active-session`；其他账号等级未测） | 所有 shell 共用 daemon 的一条连接 |
 | 每条连接的通道数 | 10（sshd `MaxSessions`） | 每个 attach 占 1 个，命令排队共用 1 个，因此最多同时 attach 9 个 |
-| 客户端无响应后名额的释放时间 | 约 141 秒（仅测一次） | 遇到 429 时最多等 200 秒 |
+| 客户端无响应后名额的释放时间 | 不固定：旧连接在后端看来还开着，就一直占用。测过一次约 141 秒；2026-12-28 一次真实断网后约 8 分钟才连上。同日在 CPU runtime 上用本地中继冻结旧连接但不关闭，7 分钟后仍返回 429，关闭后 18 秒内重连成功 | 单个请求遇到 429 时最多等 200 秒；连上过的 daemon 会一直重连，刚启动的只在有请求等待时尝试 |
 
 未 attach 的 shell 不占通道，总数上限为 50（`MAX_SHELLS`，包括刚退出、仍在保留期内的）。
 
@@ -802,7 +802,9 @@ fs.ts: fsDownloadCommand()
 
 - **按需建立**：第一次使用 `shell` 时才连接，之后保持并自动重连（指数退避，上限 30 秒；有请求在等待时上限 5 秒）。
 - **断线检测**：WebSocket 关闭时立即断开；半开连接由 SSH keepalive（15 秒 × 2）发现。
-- **等待时限**：请求在连接失败时继续等待，429 为 200 秒，401/403/404 为 20 秒（代理令牌过期时也返回 404，daemon 会很快换新），其他为 60 秒。已 attach 的 shell 不限时。
+- **等待时限**：请求在连接失败时继续等待，429 为 200 秒，401/403/404 为 20 秒（代理令牌过期时也返回 404，daemon 会很快换新），其他为 60 秒。等待期间遇到多种失败时取其中最长的，因此 429 之后偶发的一次握手超时不会让请求提前失败。已 attach 的 shell 不限时。
+- **取消**：CLI 退出或被杀后，它还没发出的请求随之取消（`RunOptions.signal`），否则恢复连接后会执行一条已被放弃的 `shell send`。已经发给 runtime 的命令不受影响。
+- **日志**：断线、重连失败的原因（连续相同的只记一次）和恢复都带时间写入 `daemon-<server-id>.log`。
 - **命令串行**：`run()` 逐条执行。执行中断线时，只有标记为 `repeatable` 的只读命令会重跑，其他命令抛出 `ConnectionLostError`。
 
 #### 4.10.2 会话管理
@@ -814,7 +816,7 @@ fs.ts: fsDownloadCommand()
 - **历史**：每个 shell 50000 行（`HISTORY_LINES`）。attach 和不带 `--tail` 的快照取最近 1000 行。
 - **输入**（`shell send`）：`load-buffer -` 加 `paste-buffer -d -r`，按原字节写入终端。较新的 tmux 默认转义控制字符，需要 `-S` 关闭；旧版不认识 `-S`，会退回不带该参数的写法。
 - **快照**（`--no-wait` / `--tail`）：`capture-pane -p -J`。由 tmux 渲染，进度条只保留最终画面，长行不会被折断。
-- **列表**：读取 `tmux ls`。重连期间返回缓存并标为 `reconnecting`。
+- **列表**：读取 `tmux ls`。重连期间返回缓存并标为 `reconnecting`，在 stderr 说明列表截止到何时；已退出满 5 分钟的 shell 不再列出，因为 runtime 此时通常已将其删除。
 
 `servers.json` 的 `hasShells` 记录 runtime 上是否有 shell。`shell list` 只查询有 shell 或 daemon 正在运行的 runtime，必要时启动 daemon。
 

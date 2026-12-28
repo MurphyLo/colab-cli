@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import readline from 'node:readline';
 import { once } from 'node:events';
 import { ConnectionLostError, SshConnection } from '../.test-build/terminal/ssh-connection.js';
 import { ShellManager } from '../.test-build/terminal/shell-manager.js';
@@ -122,6 +126,111 @@ test('attached shells resume after the connection drops', tmux, async (t) => {
   assert.equal(runtime.peak, 1);
 });
 
+test('while disconnected, the list says so and drops shells that are gone by now', tmux, async (t) => {
+  const runtime = await sshRuntime(t);
+  const shells = connect(t, runtime);
+  await shells.open(1, 80, 24);
+  await shells.open(2, 80, 24);
+  await shells.send(1, 'exit\n');
+  const statuses = async (caller) => (await shells.list(caller)).map((s) => [s.shellId, s.status]);
+  await until(async () => (await statuses())[0][1] === 'closed', 'the shell to close');
+  const connected = [];
+  await statuses({ notice: (m) => connected.push(m) });
+  assert.deepEqual(connected, []);
+
+  runtime.refuse = 429;
+  runtime.drop();
+  await until(() => !shells.transport.isConnected, 'the drop to be noticed');
+  const notices = [];
+  assert.deepEqual(await statuses({ notice: (m) => notices.push(m) }), [[1, 'closed'], [2, 'reconnecting']]);
+  assert.match(notices.join('\n'), /reconnecting[^]*as of .*connection was lost/i);
+
+  // The runtime removes a closed shell after five minutes.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 301_000 });
+  assert.deepEqual(await statuses(), [[2, 'reconnecting']]);
+});
+
+test('a viewer that leaves while waiting for the connection is not attached later', tmux, async (t) => {
+  const runtime = await sshRuntime(t);
+  const shells = connect(t, runtime);
+  await shells.open(1, 80, 24);
+  runtime.refuse = 429;
+  runtime.drop();
+  await until(() => !shells.transport.isConnected, 'the drop to be noticed');
+  const v = viewer();
+  const attached = shells.attach(1, 80, 24, v);
+  shells.detach(v);
+  await attached;
+  runtime.refuse = undefined;
+  await shells.snapshot(1);
+  assert.deepEqual(runtime.commands.filter((c) => c.includes(' attach -d ')), []);
+  assert.equal(v.reason, undefined);
+});
+
+test('daemon: requests of a client that is gone are not carried out later', tmux, async (t) => {
+  const runtime = await sshRuntime(t);
+  // Use a short path: Unix domain sockets have a small path length limit.
+  const home = fs.mkdtempSync('/tmp/cs-');
+  const id = '12345678-1234-4234-8234-123456789012';
+  const config = path.join(home, '.config/colab-cli');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'servers.json'), JSON.stringify([{
+    id, label: 'test', variant: 'DEFAULT', endpoint: 'test', token: 'test', proxyUrl: runtime.url,
+    tokenExpiry: new Date(Date.now() + 3600000), dateAssigned: new Date(),
+  }]));
+  const child = fork(new URL('./fixtures/daemon-recovery-worker.mjs', import.meta.url), [id], {
+    env: { ...process.env, TEST_HOME: home }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  let log = '';
+  child.stdout.on('data', (d) => { log += d; });
+  const sockets = [];
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const socketPath = path.join(config, `daemon-${id}.sock`);
+  await until(() => fs.existsSync(socketPath), 'the daemon');
+  const client = async () => {
+    const socket = net.connect(socketPath);
+    sockets.push(socket);
+    const lines = readline.createInterface({ input: socket })[Symbol.asyncIterator]();
+    const next = async () => JSON.parse((await lines.next()).value);
+    assert.equal((await next()).type, 'ready');
+    const request = async (msg, reply) => {
+      socket.write(JSON.stringify(msg) + '\n');
+      for (;;) { const got = await next(); if (got.type === reply) return got; }
+    };
+    return { socket, request };
+  };
+
+  const stays = await client();
+  await stays.request({ type: 'shell_open', cols: 80, rows: 24, shellId: 1 }, 'shell_opened');
+  runtime.refuse = 429;
+  runtime.drop();
+  for (const msg of [
+    { type: 'shell_send', shellId: 1, data: 'echo "late $((40 + 2))"\n' },
+    { type: 'shell_open', cols: 80, rows: 24, shellId: 2 },
+  ]) {
+    const { socket, request } = await client();
+    await request(msg, 'shell_notice');
+    socket.destroy();
+  }
+  await until(() => /connection lost/i.test(log) && /HTTP 429/.test(log), 'the log');
+  runtime.refuse = undefined;
+
+  await stays.request({ type: 'shell_send', shellId: 1, data: 'echo "on $((40 + 3))"\n' }, 'shell_send_ack');
+  let screen;
+  await until(async () => {
+    screen = (await stays.request({ type: 'shell_attach', shellId: 1, noWait: true }, 'shell_attach_batch')).buffered;
+    return screen.includes('on 43');
+  }, 'the input that was still wanted');
+  assert.ok(!screen.includes('late'), screen);
+  const { shells } = await stays.request({ type: 'shell_list' }, 'shell_list_result');
+  assert.deepEqual(shells.map((s) => s.shellId), [1]);
+  assert.match(log, /reconnected/i);
+});
+
 test('a new daemon finds the shells an earlier one left', tmux, async (t) => {
   const runtime = await sshRuntime(t);
   const first = connect(t, runtime);
@@ -204,6 +313,26 @@ test('refusals are retried for a while, then reported', async (t) => {
     assert.equal(attempts, before, 'nothing left to connect for');
     connection.close();
   }
+});
+
+test('one failure of another kind does not cut short the wait for a refused connection', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { SshRefusedError } = await import('../.test-build/terminal/ssh-connection.js');
+  const connection = new SshConnection(() => '', () => '');
+  t.after(() => connection.close());
+  const start = Date.now();
+  const elapsed = () => (Date.now() - start) / 1000;
+  connection.dial = async () => {
+    throw elapsed() > 75 && elapsed() < 90 ? new Error('Opening handshake has timed out') : new SshRefusedError(429);
+  };
+  let error;
+  connection.run('true').catch((err) => { error = err; });
+  while (!error && elapsed() < 300) {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    if (!error) t.mock.timers.tick(1_000);
+  }
+  assert.match(error.message, /HTTP 429/);
+  assert.ok(elapsed() >= 200 && elapsed() <= 206, `${elapsed()}s`);
 });
 
 test('closing cancels a handshake in progress', { timeout: 10_000 }, async (t) => {

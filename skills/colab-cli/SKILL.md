@@ -185,7 +185,7 @@ colab shell send 1 --signal INT
 - Use `colab shell --background` when the caller cannot block on an interactive TTY; it prints a shell ID and exits while the shell keeps running on the runtime.
 - Multiple shell sessions on the same runtime run in parallel and are independent — opening a new shell does not disturb existing ones, and each keeps its own history. A runtime takes up to 50 shells, of which 9 can be attached (streaming) at a time; `--no-wait`, `--tail` and `send` do not count.
 - Shells run in tmux on the runtime. They survive network drops, sleep and daemon restarts, and an attached shell resumes by itself.
-- The first shell command on a runtime takes several seconds to connect. If it reports HTTP 429, an earlier connection has not been released yet; the command keeps retrying for about 3 minutes, so let it run.
+- The first shell command on a runtime takes several seconds to connect. If it reports HTTP 429, an earlier connection has not been released yet; the command keeps retrying for about 3 minutes, so let it run. If it still fails, carry on with `colab exec`, which does not use this connection, and try the shell again later.
 - Use `colab shell list` to inspect active shell sessions and whether a client is currently attached.
 - Use `colab shell attach <id> --no-wait` to print recent output (up to about 1000 lines) and the status, then exit. Use `--tail <n>` to return the last N lines instead (up to 50000). Once the shell has exited, the status includes its exit code.
 - Use `colab shell attach <id>` to show recent output and continue streaming live output. If another client is already attached, it will be detached and notified.

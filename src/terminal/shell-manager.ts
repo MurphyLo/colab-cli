@@ -12,7 +12,7 @@ import { StringDecoder } from 'string_decoder';
 import type { ClientChannel } from 'ssh2';
 import type { ShellListEntry, ShellStatus } from '../daemon/protocol.js';
 import { ConnectionLostError, SshRefusedError } from './ssh-connection.js';
-import type { SshConnection, SshConnectionEvents } from './ssh-connection.js';
+import type { RunOptions, SshConnection, SshConnectionEvents } from './ssh-connection.js';
 
 const TMUX = 'tmux -L colab-cli';
 const SESSION_PREFIX = 'cli-';
@@ -44,6 +44,14 @@ export interface ShellViewer {
 
 type Notice = (message: string) => void;
 
+/** Whoever makes a request. */
+export interface ShellCaller {
+  /** Told about connection trouble while the request waits. */
+  notice?: Notice;
+  /** Aborted when the caller is gone: what was not sent yet no longer is. */
+  signal?: AbortSignal;
+}
+
 export class ShellError extends Error {
   constructor(message: string, readonly code?: 'id_in_use') {
     super(message);
@@ -54,6 +62,8 @@ interface KnownShell {
   startedAt: Date;
   closed: boolean;
   exitCode?: number;
+  /** When the shell was first seen closed. */
+  closedSeenAt?: number;
 }
 
 interface Attachment {
@@ -62,8 +72,8 @@ interface Attachment {
   cols: number;
   rows: number;
   channel?: ClientChannel;
-  /** The viewer left or was told that the shell closed. */
-  released: boolean;
+  /** Aborted once the viewer left or was told that the shell closed. */
+  readonly released: AbortController;
 }
 
 function sessionName(shellId: number): string {
@@ -131,6 +141,7 @@ export class ShellManager implements SshConnectionEvents {
   private readonly attachments = new Map<number, Attachment>();
   private readonly waiting = new Set<Notice>();
   private lastNotice?: string;
+  private disconnectedAt?: Date;
   /** Whether `known` covers all shells on the runtime. */
   private synced: boolean;
 
@@ -158,6 +169,7 @@ export class ShellManager implements SshConnectionEvents {
   };
 
   readonly onDisconnected = (): void => {
+    this.disconnectedAt = new Date();
     this.announce('Connection lost; reconnecting. Input is not sent until then.');
   };
 
@@ -173,7 +185,7 @@ export class ShellManager implements SshConnectionEvents {
   }
 
   /** Passes connection trouble on to a request for as long as it runs. */
-  private async noticing<T>(notice: Notice | undefined, request: () => Promise<T>): Promise<T> {
+  private async noticing<T>({ notice }: ShellCaller, request: () => Promise<T>): Promise<T> {
     if (!notice) return request();
     if (this.lastNotice) notice(this.lastNotice);
     this.waiting.add(notice);
@@ -186,9 +198,11 @@ export class ShellManager implements SshConnectionEvents {
 
   // ── Requests ──
 
-  async open(shellId: number, cols: number, rows: number, notice?: Notice): Promise<void> {
+  async open(shellId: number, cols: number, rows: number, caller: ShellCaller = {}): Promise<void> {
     const script = createScript(shellId, dimension(cols, 80), dimension(rows, 24));
-    const result = await this.noticing(notice, () => this.transport.run(script));
+    const result = await this.noticing(caller, () =>
+      this.transport.run(script, { signal: caller.signal }),
+    );
     if (result.code === EXIT_TOO_MANY) {
       throw new ShellError(`This runtime already has ${MAX_SHELLS} shells. Exit some of them first.`);
     }
@@ -200,22 +214,28 @@ export class ShellManager implements SshConnectionEvents {
     this.setMayHaveShells(true);
   }
 
-  async list(notice?: Notice): Promise<ShellListEntry[]> {
+  async list(caller: ShellCaller = {}): Promise<ShellListEntry[]> {
     if (!this.mayHaveShells) return [];
-    // While reconnecting, what we last knew is more useful than waiting.
     if (!this.synced || this.transport.isConnected) {
-      await this.noticing(notice, () => this.refresh());
+      await this.noticing(caller, () => this.refresh({ signal: caller.signal }));
+    } else {
+      // While reconnecting, what we last knew is more useful than waiting.
+      this.forgetRemoved();
+      if (this.lastNotice) caller.notice?.(this.lastNotice);
+      caller.notice?.(
+        `Shells are shown as of ${this.disconnectedAt?.toLocaleTimeString()}, when the connection was lost.`,
+      );
     }
     return [...this.known.keys()].map((id) => this.entry(id));
   }
 
   /** Looks a shell up, asking the runtime only when it is not known here. */
-  async find(shellId: number, notice?: Notice): Promise<ShellListEntry | undefined> {
-    if (!this.known.has(shellId)) await this.list(notice);
+  async find(shellId: number, caller: ShellCaller = {}): Promise<ShellListEntry | undefined> {
+    if (!this.known.has(shellId)) await this.list(caller);
     return this.known.has(shellId) ? this.entry(shellId) : undefined;
   }
 
-  async send(shellId: number, data: string, notice?: Notice): Promise<void> {
+  async send(shellId: number, data: string, caller: ShellCaller = {}): Promise<void> {
     if (data === '') return;
     const buffer = `input-${shellId}`;
     const paste = (flags: string) =>
@@ -231,7 +251,9 @@ export class ShellManager implements SshConnectionEvents {
     try {
       this.check(
         shellId,
-        await this.noticing(notice, () => this.transport.run(script, { input: data })),
+        await this.noticing(caller, () =>
+          this.transport.run(script, { input: data, signal: caller.signal }),
+        ),
       );
     } catch (err) {
       if (!(err instanceof ConnectionLostError)) throw err;
@@ -245,7 +267,7 @@ export class ShellManager implements SshConnectionEvents {
   async snapshot(
     shellId: number,
     tail?: number,
-    notice?: Notice,
+    caller: ShellCaller = {},
   ): Promise<{ buffered: string; status: ShellStatus; exitCode?: number }> {
     const lines = Number.isSafeInteger(tail) && tail! > 0 ? Math.min(tail!, HISTORY_LINES) : undefined;
     const script = [
@@ -253,8 +275,8 @@ export class ShellManager implements SshConnectionEvents {
       `${TMUX} display -p -t ${paneTarget(shellId)} '#{pane_dead} #{pane_dead_status}'`,
       `${TMUX} capture-pane -p -J -S -${lines ?? REPLAY_LINES} -t ${paneTarget(shellId)}`,
     ].join('\n');
-    const result = await this.noticing(notice, () =>
-      this.transport.run(script, { repeatable: true }),
+    const result = await this.noticing(caller, () =>
+      this.transport.run(script, { repeatable: true, signal: caller.signal }),
     );
     this.check(shellId, result);
     const [state, ...screen] = result.stdout.split('\n');
@@ -282,7 +304,7 @@ export class ShellManager implements SshConnectionEvents {
       viewer,
       cols: dimension(cols, 80),
       rows: dimension(rows, 24),
-      released: false,
+      released: new AbortController(),
     };
     this.attachments.set(shellId, attachment);
     if (previous) {
@@ -293,6 +315,7 @@ export class ShellManager implements SshConnectionEvents {
     try {
       await this.stream(attachment, true);
     } catch (err) {
+      if (attachment.released.signal.aborted) return;
       this.release(attachment);
       throw err;
     }
@@ -329,9 +352,10 @@ export class ShellManager implements SshConnectionEvents {
 
   private async stream(attachment: Attachment, first: boolean): Promise<void> {
     const { shellId, viewer, cols, rows } = attachment;
-    await this.transport.openTerminal(attachScript(shellId, first), { cols, rows }, (channel) => {
+    const released = attachment.released.signal;
+    const onOpen = (channel: ClientChannel) => {
       channel.on('error', () => {});
-      if (attachment.released) {
+      if (released.aborted) {
         channel.close();
         return;
       }
@@ -342,23 +366,25 @@ export class ShellManager implements SshConnectionEvents {
         channel.setWindow(attachment.rows, attachment.cols, 0, 0);
       }
       channel.on('data', (chunk: Buffer) => {
-        if (!attachment.released) viewer.output(decoder.write(chunk));
+        if (!released.aborted) viewer.output(decoder.write(chunk));
       });
       channel.on('close', () => {
-        if (attachment.released) return;
+        if (released.aborted) return;
         attachment.channel = undefined;
         void this.resume(attachment, generation);
       });
-    });
+    };
+    await this.transport.openTerminal(attachScript(shellId, first), { cols, rows }, onOpen, released);
   }
 
   /** The stream of an attached shell stopped: attach again, or say why not. */
   private async resume(attachment: Attachment, generation: number): Promise<void> {
     const { shellId } = attachment;
-    while (!attachment.released) {
+    const released = attachment.released.signal;
+    while (!released.aborted) {
       try {
-        await this.refresh(true);
-        if (attachment.released) return;
+        await this.refresh({ patient: true, signal: released });
+        if (released.aborted) return;
         const shell = this.known.get(shellId);
         if (!shell) return this.end(attachment, 'session ended');
         if (shell.closed) {
@@ -376,13 +402,13 @@ export class ShellManager implements SshConnectionEvents {
   }
 
   private end(attachment: Attachment, reason: string): void {
-    if (attachment.released) return;
+    if (attachment.released.signal.aborted) return;
     this.release(attachment);
     attachment.viewer.closed(reason);
   }
 
   private release(attachment: Attachment): void {
-    attachment.released = true;
+    attachment.released.abort();
     attachment.channel?.close();
     attachment.channel = undefined;
     if (this.attachments.get(attachment.shellId) === attachment) {
@@ -393,25 +419,38 @@ export class ShellManager implements SshConnectionEvents {
   // ── State ──
 
   /** Reads from tmux which shells exist and how they are. */
-  private async refresh(patient = false): Promise<void> {
+  private async refresh(options: Pick<RunOptions, 'patient' | 'signal'>): Promise<void> {
     const { code, stdout, stderr } = await this.transport.run(
       `${TMUX} ls -F '#{session_name} #{session_created} #{pane_dead} #{pane_dead_status}'`,
-      { patient, repeatable: true },
+      { ...options, repeatable: true },
     );
     if (code !== 0 && !/no server running|error connecting/.test(stderr)) {
       throw new ShellError(remoteFailure(code, stderr));
     }
+    const before = new Map(this.known);
     this.known.clear();
     for (const line of code === 0 ? stdout.split('\n') : []) {
       const match = line.match(/^cli-(\d+) (\d+) (.*)$/);
       if (!match) continue;
-      this.known.set(Number(match[1]), {
+      const shellId = Number(match[1]);
+      const state = parsePaneState(match[3]);
+      this.known.set(shellId, {
         startedAt: new Date(Number(match[2]) * 1000),
-        ...parsePaneState(match[3]),
+        ...state,
+        ...(state.closed ? { closedSeenAt: before.get(shellId)?.closedSeenAt ?? Date.now() } : {}),
       });
     }
     this.synced = true;
     this.setMayHaveShells(this.known.size > 0);
+  }
+
+  /** Drops the closed shells that the runtime has removed by now. */
+  private forgetRemoved(): void {
+    for (const [shellId, { closedSeenAt }] of this.known) {
+      if (closedSeenAt !== undefined && Date.now() - closedSeenAt >= CLOSED_RETENTION_S * 1000) {
+        this.known.delete(shellId);
+      }
+    }
   }
 
   private entry(shellId: number): ShellListEntry {

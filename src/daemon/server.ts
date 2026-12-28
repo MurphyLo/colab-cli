@@ -494,6 +494,8 @@ function handleClient(
   };
 
   const shellNotice = (message: string) => send({ type: 'shell_notice', message });
+  const clientGone = new AbortController();
+  const shellCaller = { notice: shellNotice, signal: clientGone.signal };
   const shellViewer = {
     shellId: 0,
     output(data: string) { send({ type: 'shell_output', shellId: this.shellId, data }); },
@@ -738,7 +740,7 @@ function handleClient(
 
       case 'shell_open':
         await shellRequest(async () => {
-          await shells.open(msg.shellId, msg.cols, msg.rows, shellNotice);
+          await shells.open(msg.shellId, msg.cols, msg.rows, shellCaller);
           send({ type: 'shell_opened', shellId: msg.shellId });
         });
         break;
@@ -746,7 +748,7 @@ function handleClient(
       case 'shell_attach':
         await shellRequest(async () => {
           if (msg.noWait) {
-            const snapshot = await shells.snapshot(msg.shellId, msg.tail, shellNotice);
+            const snapshot = await shells.snapshot(msg.shellId, msg.tail, shellCaller);
             send({ type: 'shell_attach_batch', shellId: msg.shellId, ...snapshot });
           } else {
             shellViewer.shellId = msg.shellId;
@@ -770,9 +772,9 @@ function handleClient(
       case 'shell_list':
         await shellRequest(async () => {
           let entries;
-          if (msg.shellId === undefined) entries = await shells.list(shellNotice);
+          if (msg.shellId === undefined) entries = await shells.list(shellCaller);
           else {
-            const entry = await shells.find(msg.shellId, shellNotice);
+            const entry = await shells.find(msg.shellId, shellCaller);
             entries = entry ? [entry] : [];
           }
           send({ type: 'shell_list_result', shells: entries });
@@ -781,7 +783,7 @@ function handleClient(
 
       case 'shell_send':
         await shellRequest(async () => {
-          await shells.send(msg.shellId, msg.data, shellNotice);
+          await shells.send(msg.shellId, msg.data, shellCaller);
           send({ type: 'shell_send_ack', shellId: msg.shellId });
         });
         break;
@@ -886,6 +888,7 @@ function handleClient(
       // Detach the socket but keep the execution running in the daemon.
       active.attachedSocket = undefined;
     }
+    clientGone.abort();
     shells.detach(shellViewer);
     rl.close();
   });

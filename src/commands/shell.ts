@@ -188,7 +188,7 @@ export async function shellAttachCommand(
 
 export async function shellListCommand(): Promise<void> {
   const results = await withShellDaemons(async (client, endpoint) => {
-    const shells = await client.shellList(undefined, noticeToStderr);
+    const shells = await client.shellList(undefined, (message) => noticeToStderr(`${endpoint}: ${message}`));
     client.close();
     return shells.map((shell) => ({ ...shell, endpoint }));
   });

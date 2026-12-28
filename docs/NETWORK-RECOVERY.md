@@ -29,13 +29,19 @@ Network changes do not restart the remote runtime or resubmit Python code.
   reconnected, attached shells are attached again and tmux redraws the current screen.
   Output that scrolled off it meanwhile is not replayed into the open window;
   read it with `shell attach <id> --tail <n>`.
-  `shell list` reports `reconnecting`. Keys typed during a disconnect are
+  `shell list` reports `reconnecting` and says on stderr as of when the list is. Keys typed during a disconnect are
   dropped, not queued or replayed. `shell send` is acknowledged after the input
   was written to the remote terminal; if the connection drops while sending, it
   reports that the outcome is unknown and does not retry.
 - The backend may count a dropped SSH connection for a few minutes and refuse a
   new one with HTTP 429. Requests keep trying for up to 200 seconds, attached
-  shells for as long as it takes.
+  shells for as long as it takes, and so does a daemon that was connected before.
+  A daemon that was just started only tries while a request waits. Reconnecting
+  took about 8 minutes after a network outage on 2026-12-28.
+- A shell request whose CLI exits or is killed before it was sent is cancelled,
+  not carried out once the connection is back.
+- The daemon log records with times when the SSH connection was lost, why
+  attempts to reconnect fail, and when it was restored.
 - Stdin send failures preserve the pending prompt. Detaching the CLI also keeps
   pending stdin so `exec send --stdin` or a subsequent attach can answer it.
 - File metadata / directory operations and upload / download requests retry

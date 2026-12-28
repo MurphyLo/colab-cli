@@ -41,6 +41,8 @@ export interface RunOptions {
   patient?: boolean;
   /** Run again if the connection drops. Only for commands without side effects. */
   repeatable?: boolean;
+  /** Gives up on a command that was not sent yet. */
+  signal?: AbortSignal;
 }
 
 /** The connection dropped while a command was running. */
@@ -87,9 +89,16 @@ function patienceMs(err: unknown): number {
   }
 }
 
+/** For the daemon's log, where it matters when things happened. */
+function logEvent(message: string): void {
+  log.info(`[${new Date().toISOString()}] ${message}`);
+}
+
 interface Waiter {
   since: number;
   patient: boolean;
+  /** The longest that any failure so far is worth waiting for. */
+  patienceMs: number;
   resolve: () => void;
   reject: (err: Error) => void;
 }
@@ -111,6 +120,7 @@ export class SshConnection {
   private wake?: () => void;
   private abortDial?: () => void;
   private connections = 0;
+  private downSince = 0;
   // Made for this process and never stored: the endpoint authorizes whichever
   // key comes with the request, which the proxy token authenticates.
   private readonly key = ssh2.utils.generateKeyPairSync('ed25519');
@@ -136,8 +146,9 @@ export class SshConnection {
    */
   async run(command: string, options: RunOptions = {}): Promise<RemoteResult> {
     for (;;) {
-      await this.ready(options.patient);
+      await this.ready(options);
       const turn = this.queue.then(() => {
+        options.signal?.throwIfAborted();
         // Dropped while queued: nothing was sent, so wait and queue again.
         return this.client ? this.exec(this.client, command, options.input) : undefined;
       });
@@ -156,8 +167,9 @@ export class SshConnection {
     command: string,
     size: { cols: number; rows: number },
     onOpen: (channel: ClientChannel) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
-    await this.ready();
+    await this.ready({ signal });
     const client = this.client;
     if (!client) throw new ConnectionLostError();
     const pty = { term: 'xterm-256color', ...size, width: 0, height: 0 };
@@ -175,32 +187,53 @@ export class SshConnection {
     this.rejectWaiters(() => new Error('The connection to the runtime was closed.'));
   }
 
-  private ready(patient = false): Promise<void> {
-    if (this.closed) return Promise.reject(new Error('The connection to the runtime was closed.'));
-    if (this.client) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      this.waiters.add({ since: Date.now(), patient, resolve, reject });
-      this.wake?.();
-      void this.connectLoop();
-    });
+  private async ready({ patient = false, signal }: RunOptions): Promise<void> {
+    if (this.closed) throw new Error('The connection to the runtime was closed.');
+    signal?.throwIfAborted();
+    if (this.client) return;
+    let abort = () => {};
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const waiter: Waiter = { since: Date.now(), patient, patienceMs: 0, resolve, reject };
+        abort = () => {
+          this.waiters.delete(waiter);
+          reject(signal!.reason);
+        };
+        signal?.addEventListener('abort', abort);
+        this.waiters.add(waiter);
+        this.wake?.();
+        void this.connectLoop();
+      });
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
   }
 
   /** Tries until connected, or until nothing needs the connection any more. */
   private async connectLoop(): Promise<void> {
     if (this.connecting) return;
     this.connecting = true;
+    let logged: string | undefined;
     try {
       for (let attempt = 1; !this.closed && (this.reconnect || this.waiters.size > 0); attempt++) {
         try {
           await this.dial();
+          logEvent(
+            this.connections > 1
+              ? `SSH reconnected after ${Math.round((Date.now() - this.downSince) / 1000)}s (attempt ${attempt})`
+              : `SSH connected (attempt ${attempt})`,
+          );
           return;
         } catch (err) {
           if (this.closed) return;
           const error = err instanceof Error ? err : new Error(String(err));
-          log.debug(`SSH connection attempt ${attempt} failed:`, error.message);
+          // Retries go on for as long as it takes, so repeats are left out.
+          if (error.message !== logged) logEvent(`SSH connection attempt ${attempt} failed: ${error.message}`);
+          logged = error.message;
+          for (const w of this.waiters) w.patienceMs = Math.max(w.patienceMs, patienceMs(error));
           this.rejectWaiters(
             () => error,
-            (w) => !w.patient && Date.now() - w.since >= patienceMs(error),
+            (w) => !w.patient && Date.now() - w.since >= w.patienceMs,
           );
           this.events.onRetry?.(error);
         }
@@ -230,6 +263,7 @@ export class SshConnection {
   private async dial(): Promise<void> {
     const { ws, stream } = await this.openWebSocket();
     const client = new ssh2.Client();
+    let failure: Error | undefined;
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -243,7 +277,7 @@ export class SshConnection {
       };
       this.abortDial = () => settle(new Error('Connection attempt cancelled'));
       client.on('error', (err) => {
-        log.debug('SSH error:', err.message);
+        failure = err;
         settle(err);
         client.destroy();
       });
@@ -269,6 +303,8 @@ export class SshConnection {
       ws.terminate();
       if (this.client !== client) return;
       this.client = undefined;
+      this.downSince = Date.now();
+      logEvent(`SSH connection lost${failure ? `: ${failure.message}` : ''}`);
       this.events.onDisconnected?.();
       void this.connectLoop();
     });

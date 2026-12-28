@@ -86,7 +86,7 @@ colab-cli/
 │   │
 │   ├── drive/                       # Google Drive 管理
 │   │   ├── auth.ts                  # DriveAuthManager：独立 OAuth 流程（rclone 凭据）
-│   │   ├── client.ts                # googleapis Drive v3 封装（list/download/mkdir/delete/move）
+│   │   ├── client.ts                # @googleapis/drive v3 封装（list/download/mkdir/delete/move）
 │   │   ├── resumable-upload.ts      # 可续传上传（gaxios + 会话持久化）
 │   │   ├── resumable-download.ts    # 可续传下载（HTTP Range + .part 文件）
 │   │   ├── mount-auth.ts            # MountAuthManager：DriveFS OAuth 凭据管理（环境变量驱动）
@@ -1008,7 +1008,7 @@ Drive 使用**独立的 OAuth 流程**，与 Colab 主登录分离。原因：Co
 
 ### 5.2 Drive API 封装
 
-`drive/client.ts` 使用 `googleapis` npm 包（Drive v3 API）：
+`drive/client.ts` 使用 `@googleapis/drive` npm 包（Drive v3 API；完整的 `googleapis` 包含全部 Google API，占约 196 MB）：
 
 ```typescript
 function createDriveClient(accessToken: string): drive_v3.Drive

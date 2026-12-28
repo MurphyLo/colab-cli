@@ -1,4 +1,4 @@
-import { google, drive_v3 } from 'googleapis';
+import { auth as googleAuth, drive as createDrive, drive_v3 } from '@googleapis/drive';
 
 // --- Types ---
 
@@ -87,10 +87,10 @@ function mapFile(f: drive_v3.Schema$File): DriveFileInfo {
 // --- Client creation ---
 
 function createDriveClient(accessToken: string): drive_v3.Drive {
-  const auth = new google.auth.OAuth2();
+  const auth = new googleAuth.OAuth2();
   auth.setCredentials({ access_token: accessToken });
 
-  return google.drive({ version: 'v3', auth });
+  return createDrive({ version: 'v3', auth });
 }
 
 // --- File operations ---

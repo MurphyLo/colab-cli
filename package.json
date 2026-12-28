@@ -34,10 +34,11 @@
     "test": "tsc --outDir .test-build && node --test tests/*.test.mjs"
   },
   "dependencies": {
+    "@googleapis/drive": "^22.0.0",
     "chalk": "^5.0.0",
     "commander": "^12.0.0",
+    "gaxios": "^6.7.1",
     "google-auth-library": "^9.0.0",
-    "googleapis": "^171.4.0",
     "http-proxy": "^1.18.1",
     "https-proxy-agent": "^8.0.0",
     "open": "^10.0.0",

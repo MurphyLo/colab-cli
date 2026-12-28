@@ -19,7 +19,7 @@ Treat `colab --help` and `colab <subcommand> --help` as the source of truth for 
 - `colab drive ...` uses a separate OAuth flow from `colab auth login`. The first Drive command may open a separate browser authorization step.
 - `colab drive-mount` requires `COLAB_DRIVEFS_CLIENT_ID` and `COLAB_DRIVEFS_CLIENT_SECRET` environment variables. Without them the command group is hidden entirely; users must fall back to calling `drive.mount('/content/drive')` inside Python, which triggers an in-browser ephemeral OAuth flow on every new runtime.
 - If the machine is behind a proxy, export the relevant proxy environment variables (e.g., `HTTPS_PROXY`) before calling `colab`.
-- If the command is missing, ensure Node.js is installed, then clone the repository (e.g., `git clone https://github.com/Murphylo/colab-cli.git`), navigate into it, and run `npm install`, `npm run build`, and `npm link`.
+- If the command is missing, install it with `npm install -g colab-cli` (needs Node.js 22.21+ or 24.5+).
 
 ## Default Workflow
 

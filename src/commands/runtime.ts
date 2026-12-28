@@ -146,6 +146,7 @@ export async function listRuntimesCommand(
           accelerator: a.accelerator && a.accelerator !== 'NONE' ? a.accelerator : undefined,
           shape: shapeToMachineShape(a.machineShape),
           endpoint: a.endpoint,
+          origin: runtimeManager.isLocal(a.endpoint) ? 'local' : 'external',
           createdAt: createdAts[i]?.toISOString(),
           note: runtimeManager.getServerByEndpoint(a.endpoint)?.note,
         })),
@@ -171,8 +172,9 @@ export async function listRuntimesCommand(
         ? ` - ${chalk.dim(`created ${formatLocalTime(createdAt)}`)}`
         : '';
       const note = runtimeManager.getServerByEndpoint(a.endpoint)?.note;
+      const external = runtimeManager.isLocal(a.endpoint) ? '' : '*';
       console.log(
-        `  ${chalk.green('●')} ${type}${accel} (${shape}) - ${chalk.dim(a.endpoint)}${created}${note ? ` - note: ${note}` : ''}`,
+        `  ${chalk.green('●')} ${type}${accel} (${shape}) - ${chalk.dim(a.endpoint)}${external}${created}${note ? ` - note: ${note}` : ''}`,
       );
     }
     console.log('');

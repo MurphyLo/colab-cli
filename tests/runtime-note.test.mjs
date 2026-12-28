@@ -47,6 +47,7 @@ function run(home, body) {
       list: async () => endpoints.map(assignment),
       getCreatedAt: async () => undefined,
       getServerByEndpoint: (endpoint) => storage.listStoredServers().find((s) => s.endpoint === endpoint),
+      isLocal: () => true,
     });
     ${body}
   `;

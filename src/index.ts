@@ -225,7 +225,7 @@ runtime
 
 runtime
   .command('list')
-  .description('list active runtimes')
+  .description('list active runtimes (* = not created by this CLI)')
   .action(async () => {
     await ensureLoggedIn();
     await listRuntimesCommand(runtimeManager);

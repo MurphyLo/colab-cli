@@ -209,6 +209,12 @@ export class RuntimeManager {
     return listStoredServers().find((s) => s.endpoint === endpoint);
   }
 
+  /** Whether this CLI created the runtime, going by the active profile's records. */
+  isLocal(endpoint: string): boolean {
+    const server = this.getServerByEndpoint(endpoint);
+    return server !== undefined && server.id !== adoptedServerId(endpoint);
+  }
+
   private async resolveAccelerator(
     variant: Variant,
     accelerator?: string,

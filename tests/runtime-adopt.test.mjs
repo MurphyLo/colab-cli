@@ -196,3 +196,32 @@ test('an unreadable record costs only itself', (t) => {
   `);
   assert.deepEqual(out, { read: ['cli-ep'], after: ['cli-ep', 'web-ep'], files: ['servers.json'] });
 });
+
+test('runtime list marks runtimes this CLI did not create, adopted or not', (t) => {
+  const out = run(tempHome(t), `
+    const { listRuntimesCommand } = await import(${JSON.stringify(path.join(BUILD, 'commands/runtime.js'))});
+    const { setJsonMode } = await import(${JSON.stringify(path.join(BUILD, 'output/json-output.js'))});
+    storage.storeServer({ ...${STORED}, endpoint: 'own-ep', tokenExpiry: new Date(0) });
+    active = [runtime('own-ep'), runtime('adopted-ep'), runtime('unknown-ep')];
+    await manager.resolveTarget('adopted-ep');
+    const lines = [];
+    const print = console.log;
+    console.log = (line) => lines.push(line);
+    await listRuntimesCommand(manager);
+    const text = lines.splice(0).join('\\n');
+    setJsonMode(true);
+    const write = process.stdout.write;
+    process.stdout.write = (chunk) => { lines.push(String(chunk)); return true; };
+    await listRuntimesCommand(manager);
+    process.stdout.write = write;
+    console.log = print;
+    console.log(JSON.stringify({ text, json: JSON.parse(lines.join('')) }));
+  `);
+  assert.match(out.text, /own-ep - created/);
+  assert.match(out.text, /adopted-ep\* - created/);
+  assert.match(out.text, /unknown-ep\* - created/);
+  assert.deepEqual(
+    out.json.runtimes.map((r) => [r.endpoint, r.origin]),
+    [['own-ep', 'local'], ['adopted-ep', 'external'], ['unknown-ep', 'external']],
+  );
+});

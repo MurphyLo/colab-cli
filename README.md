@@ -97,6 +97,8 @@ colab runtime destroy --endpoint <ep>    # destroy a runtime
 colab runtime restart --endpoint <ep>    # restart kernel without destroying the VM
 ```
 
+In `runtime list`, a `*` after the endpoint marks a runtime that this CLI did not create, such as one from the Colab web UI or another machine (`origin` is `local` or `external` in `--json`). The `*` is not part of the endpoint. This goes by the active profile's local runtime state.
+
 > Runtime state: `~/.config/colab-cli/servers.json`
 
 ### Usage

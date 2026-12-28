@@ -8,9 +8,11 @@ import { parseJournal, readJournal } from '../.test-build/jupyter/kernel-journal
 
 async function fixture(t) {
   const records = []; let fail = false;
+  const deleted = [];
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
-    if (req.url.includes('.jsonl')) res.end(JSON.stringify({ content: records.map(x => JSON.stringify(x)+'\n').join('') }));
+    if (req.method === 'DELETE') { deleted.push(req.url); res.end('null'); }
+    else if (req.url.includes('.jsonl')) res.end(JSON.stringify({ content: records.map(x => JSON.stringify(x)+'\n').join('') }));
     else res.end(JSON.stringify({ content: [{ name: '000000000001.jsonl' }, ...(fail ? [{name:'FAILED'}] : [])] }));
   });
   const wss = new WebSocketServer({ server });
@@ -19,14 +21,14 @@ async function fixture(t) {
   k.kernelId = 'kernel'; k.journalReady = true;
   t.after(() => { k.close(); for(const ws of wss.clients) ws.terminate(); wss.close(); server.close(); });
   let request, ws;
-  wss.on('connection', socket => { ws=socket; socket.on('message',raw=>{const m=JSON.parse(raw);if(m.header.msg_type==='execute_request')request=m;}); });
+  wss.on('connection', socket => { ws=socket; socket.on('message',raw=>{const m=JSON.parse(raw);if(m.header.msg_type==='execute_request'&&m.content.code)request=m;}); });
   await k.connectWebSocket();
   const append=(type,content,channel='iopub')=>{
     const seq=records.length+1;
     const m={seq,header:{msg_type:type},parent_header:{msg_id:request.header.msg_id},content,channel,metadata:{colab_cli_journal:{exec:request.header.msg_id,seq,ok:true}}};
     records.push(m);return m;
   };
-  return {k,records,append,send:m=>ws.send(JSON.stringify(m)),failed:()=>{fail=true;},ready:async()=>{while(!request)await new Promise(r=>setTimeout(r,1));}};
+  return {k,wss,deleted,records,append,send:m=>ws.send(JSON.stringify(m)),failed:()=>{fail=true;},ready:async()=>{while(!request)await new Promise(r=>setTimeout(r,1));}};
 }
 
 test('journal repairs missing output and terminal signals, ordering duplicate WS and HTTP messages', {timeout:5000}, async t=>{
@@ -161,4 +163,61 @@ test('a transient failure on a later segment does not mark earlier segments as r
  const url=`http://127.0.0.1:${server.address().port}`,cache=new Map();
  await assert.rejects(readJournal(url,'','session','exec',0,cache),/502/);
  assert.deepEqual((await readJournal(url,'','session','exec',0,cache)).map(x=>x.seq),[1,2,3,4]);
+});
+
+/** Drops the connection after a request was sent, and answers whether the kernel has received it. */
+async function lostConnection(t, answer) {
+ const f=await fixture(t);const asked=[];f.k.staleConnectionMs=50;
+ const stream=await f.k.execute('side_effect()');const outputs=[];
+ const result=(async()=>{for await(const x of stream)outputs.push(x);})().then(()=>'done',e=>e);await f.ready();
+ f.wss.on('connection',ws=>ws.on('message',raw=>{
+  const m=JSON.parse(raw);if(m.header.msg_type!=='execute_request')return;
+  asked.push(m);const reply=answer(f);
+  const send=(type,channel,content)=>ws.send(JSON.stringify({header:{msg_type:type},parent_header:{msg_id:m.header.msg_id},metadata:{},channel,content}));
+  if(reply){send('execute_reply','shell',reply);send('status','iopub',{execution_state:'idle'});}
+ }));
+ const id=f.k.recovery.msgId;for(const ws of f.wss.clients)ws.terminate();
+ return {f,id,asked,outputs,result};
+}
+const received=text=>({status:'ok',user_expressions:{received:{status:'ok',data:{'text/plain':text},metadata:{}}}});
+const settled=(p,ms)=>Promise.race([p,new Promise(r=>setTimeout(r,ms,'still tracked'))]);
+
+test('a request that was lost with its connection ends, without being resubmitted', {timeout:8000}, async t=>{
+ const {f,id,asked,result}=await lostConnection(t,()=>received('False'));
+ assert.match(String(await result),/did not run/);
+ assert.equal(asked.length,1);
+ const {content,header}=asked[0];
+ assert.equal(content.code,'');assert.equal(content.silent,true);assert.equal(content.store_history,false);
+ assert(content.user_expressions.received.includes(id));assert.equal(header.session,f.k.clientSessionId); // another one crashes Colab's proxy
+ assert.equal(f.k.recovery,undefined);
+ // The question leaves nothing behind, although the execution ended with its answer.
+ while(f.deleted.length<2)await new Promise(r=>setTimeout(r,5));
+ assert(f.deleted.every(url=>url.includes(header.msg_id)));assert.equal(f.k.messageHandlers.size,0);
+});
+
+for (const [name,answer] of [
+ ['the kernel has received it',()=>received('True')],
+ ['the hook cannot tell',()=>received('None')],
+ ['the question was aborted',()=>({status:'aborted'})],
+ ['the kernel is busy and does not answer',()=>undefined],
+ ['its first message arrives before the answer',f=>{f.send(f.append('stream',{name:'stdout',text:'x'}));return received('False');}],
+]) test(`an execution stays tracked when ${name}`, {timeout:8000}, async t=>{
+ const {f,asked,outputs,result}=await lostConnection(t,answer);
+ while(!asked.length)await new Promise(r=>setTimeout(r,10));
+ assert.equal(await settled(result,200),'still tracked');
+ f.append('execute_reply',{status:'ok'},'shell');f.append('status',{execution_state:'idle'});
+ await f.k.reconcileJournal();assert.equal(await result,'done');
+ assert(!outputs.some(x=>x.type==='error'));
+});
+
+test('the kernel is not asked about an execution it has already sent messages for', {timeout:8000}, async t=>{
+ const f=await fixture(t);let asked=0;f.k.staleConnectionMs=50;
+ const stream=await f.k.execute('work()');const first=stream.next();await f.ready();
+ f.send(f.append('stream',{name:'stdout',text:'x'}));await first;const next=stream.next();
+ f.wss.on('connection',ws=>ws.on('message',()=>asked++));
+ for(const ws of f.wss.clients)ws.terminate();
+ while(!f.k.isConnected||f.k._reconnecting)await new Promise(r=>setTimeout(r,10));
+ await new Promise(r=>setTimeout(r,200));assert.equal(asked,0);
+ f.append('execute_reply',{status:'ok'},'shell');f.append('status',{execution_state:'idle'});
+ await f.k.reconcileJournal();while(!(await next).done&&!(await stream.next()).done);
 });

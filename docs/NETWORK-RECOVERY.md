@@ -16,6 +16,8 @@ Network changes do not restart the remote runtime or resubmit Python code.
   waiting for the original final messages. The execution remains reserved so
   another exec cannot accidentally duplicate its side effects. Received output
   is retained. `exec clear` and history GC do not delete these active records.
+- A Python request lost with the connection it was sent on does not stay `unknown`.
+  See [Lost requests](#lost-requests).
 - For legacy executions and non-Python kernels, if final messages were permanently lost, `unknown` can remain indefinitely.
   Inspect the task through its files / an independent shell; do not blindly
   resubmit it. These legacy paths do not have a remote journal. An explicit kernel restart still resets
@@ -62,8 +64,8 @@ protocol progress are written together before notifying an attached CLI.
 
 After a daemon restart, the unfinished execution reserves the execution slot.
 Its handler is installed before reconnecting to the original kernel/session, so
-immediate Jupyter replay can be processed. Adoption sends neither another
-`execute_request` nor a `kernel_info` readiness probe. Partial completion signals
+immediate Jupyter replay can be processed. Adoption neither submits the code again
+nor sends a `kernel_info` readiness probe. Partial completion signals
 survive restarts. Pending stdin can be answered through `exec send --stdin` or
 `exec attach`; pending Colab authorization is re-established by the daemon.
 
@@ -72,7 +74,8 @@ The foreground CLI's IPC connection does not automatically reconnect. Use
 commands start the daemon if necessary. An execution remains `unknown` when
 original completion messages are unavailable, rather than being resubmitted.
 If the daemon dies between checkpointing a request and sending it, that request
-also remains uncertain: recovery intentionally never sends the code again.
+is not sent later either: recovery intentionally never sends the code again. For
+Python it ends as a [lost request](#lost-requests).
 
 Only executions started by the updated daemon have recovery metadata. Old
 unfinished logs cannot be retroactively adopted. Server buffering can still be
@@ -143,6 +146,29 @@ completion, then verifies output recovery, stdin and rich results. Run after
 `npm run build` with `node --use-env-proxy` and your normal proxy environment.
 It is not run by `npm test` and does not destroy the runtime.
 
+### Lost requests
+
+A request can be lost with the connection it was sent on. No final message ever
+comes then, and the execution used to block every later one until the kernel was
+restarted. So when a new connection opens and nothing was heard of the execution
+yet (journal cursor 0), the daemon waits 10 seconds and asks the kernel whether
+the journal hook has seen it. The question is a silent `execute_request` with
+empty code and one `user_expressions` entry.
+
+- **No**: the execution fails with a message that the code did not run. This is
+  certain. Jupyter Server closes the replaced connection of the same session and
+  aborts it after 5 seconds, so a late copy of the request can no longer get
+  through, and the kernel answers in order, after everything that arrived before.
+- **Yes, no clear answer** (for example, the hook is gone because the kernel was
+  restarted) **or no answer** (the kernel is busy): it stays tracked as before.
+
+An HTTP 404 for the journal is not used as evidence: an expired proxy token
+gives the same.
+
+The question must carry the session ID of its own connection. With any other,
+Colab's `kernel_manager_proxy` crashes and drops every connection to the runtime
+(seen on a CPU runtime on 2026-12-28; the kernel survives).
+
 ### Recorded acceptance (2026-10-16)
 
 On a real CPU Colab runtime, a user-controlled Wi-Fi outage of approximately
@@ -164,7 +190,7 @@ The opt-in live test retains these cases alongside offline completion recovery.
 
 Remaining boundaries: Colab authorization reply acknowledgement still follows the
 existing local-send path; the prompt-ID retry guard applies to ordinary stdin.
-Missing execute-request acceptance remains uncertain and is never retried.
+A request that never arrived is reported (see [Lost requests](#lost-requests)) and never retried.
 Failed journals are retained for diagnosis, and per-execution hook bookkeeping
 is retained for the lifetime of the kernel; output from background threads after
 idle may recreate a cleaned journal. These are not covered by this follow-up.

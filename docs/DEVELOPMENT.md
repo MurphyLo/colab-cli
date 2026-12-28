@@ -332,7 +332,7 @@ CLI 与守护进程之间使用 **NDJSON**（Newline-Delimited JSON）通信。
 {"event":"done"}
 ```
 
-**恢复机制**：守护进程先取得 IPC socket 所有权，再扫描日志恢复执行历史。`checkpoint` 事件将 kernel/client session/request ID、完成信号、输入/认证等待状态与输出一起持久化；写入在提交代码或向 CLI 交付输出之前完成。未结束且有 checkpoint 的执行占用执行槽位，新 daemon 先恢复 handler 再用原身份重连，不发送代码或 readiness probe。旧版没有 checkpoint 的未完成记录无法接管。`output` 和 `checkpoint.output` 都用于恢复图片计数与历史。详见 [网络恢复](NETWORK-RECOVERY.md)。
+**恢复机制**：守护进程先取得 IPC socket 所有权，再扫描日志恢复执行历史。`checkpoint` 事件将 kernel/client session/request ID、完成信号、输入/认证等待状态与输出一起持久化；写入在提交代码或向 CLI 交付输出之前完成。未结束且有 checkpoint 的执行占用执行槽位，新 daemon 先恢复 handler 再用原身份重连，不重发代码，也不发送 readiness probe。旧版没有 checkpoint 的未完成记录无法接管。`output` 和 `checkpoint.output` 都用于恢复图片计数与历史。详见 [网络恢复](NETWORK-RECOVERY.md)。
 
 **GC 策略**：保留最近 50 次执行，超出后删除最早的已完成执行（含日志文件）。另外 `exec clear` 命令支持手动清理：不带参数清理所有已完成执行，带 ID 清理指定执行。
 
@@ -357,7 +357,7 @@ ELAPSED 列显示执行时长：运行中取 `now - startedAt`，已完成取 `f
 | `runtime resources` | `ColabClient.getResources(proxyUrl, token)` 查询 runtime 的 RAM / 磁盘 / GPU 使用情况 |
 | `runtime restart` | 通过 IPC 发送 `restart` 命令，守护进程内部重启 kernel。重启期间 `KernelConnection.isRestarting` 为 `true` |
 | `runtime destroy` | `RuntimeManager.destroy()` 调用 `stopDaemon(serverId)`（协议优先：发 `shutdown` 让守护进程自清理；socket 不可达或 5s 内未退出时回退 SIGTERM）。在此之前先按 endpoint 列出并 `DeleteRuntime` |
-| Kernel WebSocket 断开 | 保留 kernel/session 与执行 handler，持续重连（退避上限 30s）。执行标记为 reconnecting / unknown，仅收到原执行的 execute_reply + idle 才完成；不通过探测结果推断执行结局，不重发代码。详见 [网络恢复](NETWORK-RECOVERY.md) |
+| Kernel WebSocket 断开 | 保留 kernel/session 与执行 handler，持续重连（退避上限 30s）。执行标记为 reconnecting / unknown，仅收到原执行的 execute_reply + idle 才完成；不重发代码。唯一的例外是请求随旧连接丢失：重连 10 秒后询问 kernel 是否收到过它，明确没有才以「代码没有运行」结束。详见 [网络恢复](NETWORK-RECOVERY.md) |
 | Shell 的 SSH 连接断开 | 持续重连，`shell list` 显示 reconnecting；shell 在 runtime 上继续运行，恢复后自动重新 attach。断线期间的输入不发送。见 §4.10 |
 | kernel 崩溃（segfault、`os._exit`） | Colab 自动重启 kernel → 新 kernel 发送 `status: starting` → `KernelConnection.handleMessage()` 检测到后 abort 活跃的 `executeAndStream` generator → `runExecution()` catch 调用 `store.fail()` → `crashed` 状态。参见 §4.7 |
 | 系统重启 | `.pid` / `.sock` 文件残留。`isDaemonRunning()` 以 socket 可达性为判据返回 false → `startDaemon()` spawn 新守护进程 → `claimSocket()` 发现 socket 文件为 stale 后 unlink 并 listen |

@@ -92,6 +92,16 @@ def _colab_cli_install_journal(client_session):
     if current.get('msg_id'): st['skip'].add(current['msg_id'])
 `;
 
+/**
+ * Python expression: whether the hook has seen an execution in this kernel
+ * process. None if the hook cannot tell, e.g. because the kernel was restarted.
+ */
+export function receivedExpression(session: string, execution: string): string {
+  return `(lambda s: (lambda st: ${JSON.stringify(execution)} in st['executions'] ` +
+    `if st and s.send is st['hook_send'] and ${JSON.stringify(session)} in st['sessions'] else None)` +
+    `(getattr(s, '_colab_cli_journal_v1', None)))(get_ipython().kernel.session)`;
+}
+
 export interface JournalMessage {
   seq: number;
   header: Record<string, any>;

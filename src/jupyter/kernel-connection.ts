@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import { JOURNAL_BOOTSTRAP, readJournal, JournalIntegrityError, removeJournal } from './kernel-journal.js';
+import { JOURNAL_BOOTSTRAP, readJournal, receivedExpression, JournalIntegrityError, removeJournal } from './kernel-journal.js';
 import { monitorWebSocket, discardWebSocket, reconnectDelay } from '../utils/websocket-health.js';
 import { v4 as uuid } from 'uuid';
 import { z } from 'zod';
@@ -146,6 +146,10 @@ export class KernelConnection {
   private journalRequired = false;
   private installingJournal = false;
   private reconcileJournal?: () => Promise<void>;
+  /** Finds out, on a new connection, whether the current request was lost with the old one. */
+  private verifyDelivery?: () => void;
+  /** After a new connection replaced one of the same session, Jupyter Server drops the old within 5s. */
+  private readonly staleConnectionMs: number = 10_000;
 
   constructor(
     private readonly getProxyUrl: () => string,
@@ -479,6 +483,57 @@ export class KernelConnection {
     return this._reconnecting;
   }
 
+  /**
+   * Asks the kernel whether it has received an execution. Runs no user code and
+   * waits its turn behind whatever is running. Not called back without a clear
+   * answer. Returns a function that takes the question back.
+   */
+  private askWhetherReceived(
+    { clientSessionId, msgId }: ExecutionRecovery,
+    answer: (received: boolean) => void,
+  ): () => void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return () => {};
+    const id = uuid();
+    let asking = true, replied = false, idle = false;
+    this.messageHandlers.set(id, (msg) => {
+      if (msg.header?.msg_type === 'execute_reply') {
+        replied = true;
+        const text = msg.content?.user_expressions?.received?.data?.['text/plain'];
+        if (asking && (text === 'True' || text === 'False')) answer(text === 'True');
+      }
+      if (msg.header?.msg_type === 'status' && msg.content?.execution_state === 'idle') idle = true;
+      if (!replied || !idle) return;
+      // The question itself was journaled as well.
+      this.messageHandlers.delete(id);
+      removeJournal(this.getProxyUrl(), this.getToken(), clientSessionId, id)
+        .catch((error) => log.debug('Retaining the journal of a delivery check:', String(error)));
+    });
+    this.ws.send(JSON.stringify({
+      header: {
+        msg_id: id,
+        msg_type: 'execute_request',
+        username: 'username',
+        // Any session but the connection's own crashes Colab's kernel_manager_proxy,
+        // which drops every connection to the runtime.
+        session: clientSessionId,
+        date: new Date().toISOString(),
+        version: '5.3',
+      },
+      parent_header: {},
+      metadata: {},
+      content: {
+        code: '',
+        silent: true,
+        store_history: false,
+        user_expressions: { received: receivedExpression(clientSessionId, msgId) },
+        allow_stdin: false,
+        stop_on_error: false,
+      },
+      channel: 'shell',
+    } satisfies JupyterMessage), () => {});
+    return () => { asking = false; };
+  }
+
   private cancelReconnect(): void {
     this.reconnectGeneration++;
     this.rejectHandshake?.(new Error('Connection attempt cancelled'));
@@ -551,6 +606,7 @@ export class KernelConnection {
         this.stopHeartbeat = monitorWebSocket(ws);
         for (const [id, error] of this.pendingAuthReplies) this.sendInputReply(id, error);
         this.pendingAuthReplies.clear();
+        this.verifyDelivery?.();
         resolve();
       });
       ws.on('error', (err) => {
@@ -968,6 +1024,29 @@ export class KernelConnection {
       } finally { syncing = false; }
     };
     this.reconcileJournal = reconcile;
+    // A request that was on its way when the connection dropped may never have
+    // reached the kernel, and then no final message will ever come. Once the
+    // server has discarded the old connection, nothing sent on it can arrive any
+    // more, and the kernel answers in order: what it has not seen by then did
+    // not run and will not.
+    const heardNothing = () => !stopped && !finished && !!state.journal && !state.journal.failure
+      && state.journal.cursor === 0 && pending.size === 0;
+    let deliveryTimer: NodeJS.Timeout | undefined;
+    let cancelQuestion: (() => void) | undefined;
+    this.verifyDelivery = () => {
+      clearTimeout(deliveryTimer);
+      cancelQuestion?.();
+      if (!heardNothing()) return;
+      deliveryTimer = setTimeout(() => {
+        if (!heardNothing()) return;
+        cancelQuestion = this.askWhetherReceived(state, (received) => {
+          if (received || !heardNothing()) return;
+          push({ error: new Error(
+            'The connection was lost before this code reached the kernel. It did not run; run it again if you still need it.',
+          ) });
+        });
+      }, this.staleConnectionMs);
+    };
     const journalTimer = state.journal ? setInterval(() => { if (Date.now() - lastMessageAt >= 10_000) void reconcile(); }, 3000) : undefined;
     journalTimer?.unref();
     this.messageHandlers.set(msgId, ingest);
@@ -1023,6 +1102,9 @@ export class KernelConnection {
     } finally {
       stopped = true;
       if (journalTimer) clearInterval(journalTimer);
+      clearTimeout(deliveryTimer);
+      cancelQuestion?.();
+      this.verifyDelivery = undefined;
       this.reconcileJournal = undefined;
       this.messageHandlers.delete(msgId);
       this.activeExecutionAbort = undefined;
